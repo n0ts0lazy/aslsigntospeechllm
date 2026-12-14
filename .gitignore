@@ -1,0 +1,8 @@
+*
+!/.gitignore
+!/*.py
+!/*.ps1
+!/*.md
+!/LICENSE
+!/requirements*.txt
+!/dataset_catalogue.csv
