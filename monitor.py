@@ -1,7 +1,7 @@
 """Live progress for V2 source preprocessing. Read-only."""
 import time, sys, os, json
 from pathlib import Path
-out=Path('G:/sign2speech/dataset/V2.0')
+from storage_paths import PREPARED as out
 names={'asl-lex':'ASL-LEX','wlasl':'WLASL','asl-alphabet':'Alphabet','ms-asl':'MS-ASL','asl-citizen':'ASL Citizen','how2sign':'How2Sign RGB','openasl':'OpenASL'}
 start=float((out/'started.txt').read_text())
 def eta(seconds):
@@ -77,7 +77,7 @@ def display():
     s=json.loads((out/'status.json').read_bytes())
     jobs=s['jobs']
     active=next(((k,v) for k,v in jobs.items() if v.get('state') in ('running','starting')),None)
-    lines=['SIGN2SPEECH V2  |  SOURCE PREPARATION  |  '+time.strftime('%H:%M:%S')+f"  |  G: {s['free_GiB']:.1f} GiB free",
+    lines=['SIGN2SPEECH V2  |  SOURCE PREPARATION  |  '+time.strftime('%H:%M:%S')+f"  |  {out.drive} {s['free_GiB']:.1f} GiB free",
            'Updated '+s['updated']+'  |  Live timer  |  NVIDIA NVDEC + CPU','']
     now=time.time()
     updated=(out/'status.json').stat().st_mtime
@@ -110,14 +110,14 @@ def display():
             text=f"{key} | JSON batches {a['parser_batches']} | CPU {a['cpu_pct']:.0f}% | free RAM {a['ram_free']} GiB"
         elif key.startswith('pose-') and not busy:
             text=f"{key} | streaming archive | CPU {a['cpu_pct']:.0f}% | free RAM {a['ram_free']} GiB"
-        lines.extend([text,f"NVDEC {a['nvdec_pct']}% | free VRAM {a['vram_free']} GiB | G: {a['disk_ms']} ms / IO",''])
+        lines.extend([text,f"NVDEC {a['nvdec_pct']}% | free VRAM {a['vram_free']} GiB | {out.drive} {a['disk_ms']} ms / IO",''])
     j=jobs.get('openasl',{})
     if 'output_gib' in j:
         observed=j['processed']-j.get('resumed',0)
         speed=observed/max(1,updated-j['started'])
         if j.get('ok',0)>=100:
             lines.append(f"OpenASL {speed:.2f} rows/s | written {j['output_gib']:.2f} GiB | projected {j['projected_gib']:.1f} GiB")
-            lines.append(f"G: projected free {j['free_after_gib']:.1f} GiB | {j['worker_groups']} processes | {j['ordered']:,} in order")
+            lines.append(f"{out.drive} projected free {j['free_after_gib']:.1f} GiB | {j['worker_groups']} processes | {j['ordered']:,} in order")
             if j['free_after_gib']<40:
                 lines.append('STORAGE ALERT | projected free space below 40 GiB')
         else:

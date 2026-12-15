@@ -8,7 +8,7 @@ from capacity import Controller
 from clips import make_clip,video
 import av, orjson, PIL.Image
 
-ROOT = Path('G:/sign2speech/dataset')
+from storage_paths import DATA as ROOT
 OUT = ROOT / 'V2.0'
 SPLITS = ('train','val','test')
 stats = {}

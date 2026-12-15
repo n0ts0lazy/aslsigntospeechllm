@@ -1,6 +1,6 @@
 # V2 media ingest
 
-Run `.\.venv\Scripts\python.exe -B -u -X utf8 prepare.py` and `.\.venv\Scripts\python.exe -B monitor.py` in separate terminals. Install requirements.txt in the V2 environment and put FFmpeg on PATH. Only run one writer. Inputs live in G:\sign2speech\dataset and outputs in its V2.0 subdirectory. Resume only for an unchanged snapshot. Completed jobs are skipped and partial manifests resume after checking row identities. Interrupted pose archives restart. Check run.err and status.json for failures.
+Run `.\.venv\Scripts\python.exe -B -u -X utf8 prepare.py` and `.\.venv\Scripts\python.exe -B monitor.py` in separate terminals. Install requirements.txt in the V2 environment and put FFmpeg on PATH. Only run one writer. Inputs live in E:\Sign2Speech\dataset and outputs in its V2.0 subdirectory. Resume only for an unchanged snapshot. Completed jobs are skipped and partial manifests resume after checking row identities. Interrupted pose archives restart. Check run.err and status.json for failures.
 
 ## Intake audit on 13 December 2026
 
@@ -35,7 +35,7 @@ OpenASL has 573 available source IDs spanning splits. All available test sources
 
 The writer processes one stage at a time. ASL-LEX, WLASL, Alphabet, MS-ASL, ASL Citizen, How2Sign RGB, How2Sign pose test, validation and training archives, then OpenASL. Queue time is excluded from the active stage estimate. Archive traversal is sequential with concurrent preview decoding.
 
-The controller samples CPU usage, free memory, available VRAM and average G: disk I/O latency every five seconds. G: maps to PhysicalDrive1 on this workstation. Worker limits apply to new tasks and running jobs can finish. The live dashboard shows busy workers against the current limit and decoder utilization. Archived RGB videos can use three simultaneous hardware decodes with CPU overflow. The queue uses CPU decoding for WLASL. See run.log for limit changes and run.err for failures.
+The controller samples CPU usage, free memory, available VRAM and average source disk I/O latency every five seconds. The controller resolves the physical disk for the configured input drive at runtime. Worker limits apply to new tasks and running jobs can finish. The live dashboard shows busy workers against the current limit and decoder utilization. Archived RGB videos can use three simultaneous hardware decodes with CPU overflow. The queue uses CPU decoding for WLASL. See run.log for limit changes and run.err for failures.
 
 The accelerated run uses a threaded ISA-L gzip reader and up to four JSON parser processes with batches of 256 frames. Preview decoding can grow to 24 workers. The current logs are accelerated.log and accelerated.err.
 
@@ -45,7 +45,7 @@ Once How2Sign has saved all three pose indexes, use `.\.venv\Scripts\python.exe 
 
 The intermediate H.264 cut is piped to memory. The final H.264 file is checked by full decode before publication. No source cleanup is performed. SQLite stores completed rows by their original TSV position. The ordered JSONL may lag the dashboard while earlier clips are still running. Restarting rebuilds the ordered manifest and skips recorded rows with existing outputs. Use the same source snapshot. Failed or missing rows remain recorded for investigation.
 
-The dashboard projects final output size using bytes per annotated second among successful clips. Initial estimates may change substantially. The writer stops issuing jobs when G: falls below 40 GiB free and drains pending work if possible. Individual clips also check free space before cutting. The forecast excludes small metadata overhead. A storage stop requires manual resumption after freeing space.
+The dashboard projects final output size using bytes per annotated second among successful clips. Initial estimates may change substantially. The writer stops issuing jobs when the source drive falls below 40 GiB free and drains pending work if possible. Individual clips also check free space before cutting. The forecast excludes small metadata overhead. A storage stop requires manual resumption after freeing space.
 
 Test crop and codec equivalence using check_clips.py. Test out-of-order writing, missing media and resumption on a synthetic fixture using check_batch.py.
 

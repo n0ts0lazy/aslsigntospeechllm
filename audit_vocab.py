@@ -7,7 +7,7 @@ D.mkdir(parents=True,exist_ok=True)
 
 import tokenizers
 from tokenizers import Tokenizer
-data=Path(r'G:\sign2speech\dataset\V2.0\selection')
+from storage_paths import SELECTION as data
 load=lambda f:json.loads((DEST/f).read_text(encoding='utf8'))
 j=load('tokenizer.json'); c=load('tokenizer_config.json')
 m=j['model']; v=m['vocab']; n=len(v); N=load('config.json')['text_config']['vocab_size']

@@ -9,7 +9,7 @@ import unicodedata
 from urllib.parse import parse_qs,urlparse
 import orjson
 
-ROOT=Path('G:/sign2speech/dataset')
+from storage_paths import DATA as ROOT
 BASE=ROOT/'V2.0'
 OUT=BASE/'selection'
 WORD=('asl-citizen','wlasl','ms-asl')

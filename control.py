@@ -39,8 +39,16 @@ class Journal:
         cmd=cmd.strip().lower().lstrip('/')
         if cmd not in COMMANDS: raise ValueError('Use pause, release, resume, stop, retry or status')
         if cmd=='status':
-            print(self.db.execute('SELECT * FROM log ORDER BY id DESC LIMIT 1').fetchone() or 'No run')
-            if (self.folder/'progress.json').exists(): print((self.folder/'progress.json').read_text())
+            event=self.db.execute('SELECT stamp,event,detail FROM log ORDER BY id DESC LIMIT 1').fetchone()
+            print(' | '.join(event) if event else 'No run',flush=True)
+            if (self.folder/'progress.json').exists():
+                state=json.loads((self.folder/'progress.json').read_text())
+                if 'eta' in state and 'nvdec' in state:
+                    print(f"Last snapshot | {state['dataset']} | {state['completed']:,}/{state['total']:,}"
+                          f" | {state['rows_s']}/s | ETA {state['eta']} | CPU {state['cpu']}"
+                          f" NVDEC {state['nvdec']} Radeon {state['radeon']} | G {state['free_GiB']} GiB free",
+                          flush=True)
+                else: print(state,flush=True)
             self.export()
             return
         with self.db:
@@ -99,7 +107,7 @@ def supervise(folder,argv,interactive=True):
                         env={**os.environ,'S2S_PARENT':str(os.getpid())})
                     launch=False
                     j.record('running',worker.pid)
-                    print('Worker',worker.pid,'| pause / release / resume / retry / stop / status',flush=True)
+                    print('Worker',worker.pid,'| Type /pause, /release, /resume, /retry, /stop or /status and press Enter',flush=True)
                 if worker is not None and worker.poll() is not None:
                     code=worker.returncode
                     worker=None

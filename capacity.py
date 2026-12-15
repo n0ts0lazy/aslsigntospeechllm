@@ -2,6 +2,7 @@
 import os, time, threading
 import psutil
 import pynvml as nv
+from storage_paths import source_disk
 
 class Controller:
     def __init__(self):
@@ -24,9 +25,8 @@ class Controller:
 
     @staticmethod
     def disk_sample():
-        # G: is on PhysicalDrive1 on this workstation.
         try:
-            d=psutil.disk_io_counters(perdisk=True).get('PhysicalDrive1')
+            d=psutil.disk_io_counters(perdisk=True).get(source_disk())
             return (d.read_time+d.write_time,d.read_count+d.write_count) if d else (0,0)
         except (OSError,RuntimeError):
             return (0,0)

@@ -2,7 +2,7 @@ from pathlib import Path
 import av,cv2,tempfile,subprocess,orjson,random,time,numpy as np
 import clips,fast_clips
 def test():
-    d=Path('G:/sign2speech/dataset')
+    from storage_paths import DATA as d
     boxes=list(orjson.loads((d/'openasl/bbox-v1.0.json').read_bytes()).values())
     img=np.random.default_rng(101).integers(0,256,(480,640,3),dtype='uint8')
     for box in random.Random(104).sample(boxes,500):

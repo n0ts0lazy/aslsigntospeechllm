@@ -1,178 +1,305 @@
-"""Build frozen Qwen vision features only. No language weights, optimizer or training."""
-from pathlib import Path
-import os, sys, io, hashlib, json, shutil, time, threading, zipfile, itertools
-from concurrent.futures import ThreadPoolExecutor
-from control import ROOT, RUN, parent_guard
-from download_qwen import DEST, REV
-parent_guard()
-os.environ.setdefault('HF_HOME',str(ROOT/'.cache'/'huggingface'))
-os.environ.setdefault('TORCH_HOME',str(ROOT/'.cache'/'torch'))
-import av, cv2, numpy as np, psutil, torch
-from safetensors import safe_open
-from safetensors.torch import save_file
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5VisionModel
-from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5VisionConfig
-from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
-from PIL import Image
+"""Overlap ordered CPU, NVDEC and Radeon decoding, BF16 extraction and disk writes."""
+import argparse
+import validation_cache as vc
+import csv
+import json
+import os
+import threading
+import time
+import pynvml as nv
+from collections import Counter, deque
+import vision_features as vf
+from cache_attention import batch_spatial_attention
+from cache_decode import DecodePools, OrderedBatch
+from cache_workers import LoaderBudget
+from cache_schedule import ORDER, owner, schedule
+from cache_streams import Capture, StreamEncoder
+from cache_writer import BufferedWriter, MAX_WRITE_DEPTH
 
-DATA=Path(os.environ.get('S2S_DATA','G:/sign2speech/dataset'))
-SELECTION=DATA/'V2.0'/'selection'
-OUT=ROOT/'.cache'/'features'
-THREAD=threading.local()
-cv2.setNumThreads(1)
-torch.set_num_threads(3)
-SIZE=224
-BLOCK=32
+GiB = 2**30
+CPUS = os.cpu_count() or 4
+MAX_WORKERS = max(1,int(os.getenv('S2S_WORKERS',str(2*max(1,CPUS-4)))))
+WRITE_DEPTH = int(os.getenv('S2S_WRITE_DEPTH',str(MAX_WRITE_DEPTH)))
+WRITE_WORKERS = int(os.getenv('S2S_WRITERS','10'))
+RESERVE_RAM = 20*GiB
+RESERVE_GPU = 2.2*GiB
 
-def guard():
-    free,total=torch.cuda.mem_get_info()
-    if free<2.2*2**30 or psutil.virtual_memory().available<20*2**30:
-        raise RuntimeError('Insufficient free memory for user reserve. Resume when idle.')
-    if shutil.disk_usage(ROOT).free < 60*2**30: raise RuntimeError('Disk reserve reached')
+class Admission:
+    def __init__(self):
+        nv.nvmlInit()
+        self.gpu=nv.nvmlDeviceGetHandleByIndex(0)
+        self.lock = threading.Condition()
+        self.pending = 0
+        self.active = self.peak = 0
+        self.cpu_active = self.cpu_peak = 0
+        self.waiting = deque()
+        self.budget = LoaderBudget(MAX_WORKERS)
+        self.how2sign_area = {}
+        with (vf.DATA/'V2.0'/'how2sign.jsonl').open(encoding='utf8') as src:
+            for line in src:
+                r=json.loads(line)
+                if r.get('status')=='ok':
+                    self.how2sign_area[r['id']]=r['width']*r['height']
+        vf.psutil.cpu_percent()
+        self.min_ram = self.min_gpu = float('inf')
 
-def load_vision():
-    assert json.loads((DEST.parent/'verified.json').read_text())['revision']==REV
-    cfg=Qwen3_5VisionConfig(**json.loads((DEST/'config.json').read_text())['vision_config'])
-    cfg._attn_implementation='sdpa'
-    # Rotary buffers are non-persistent and need real initial values.
-    model=Qwen3_5VisionModel(cfg)
-    mapping=json.loads((DEST/'model.safetensors.index.json').read_text())['weight_map']
-    state={}
-    for file in set(v for k,v in mapping.items() if k.startswith('model.visual.')):
-        with safe_open(DEST/file,framework='pt') as f:
-            for key in f.keys():
-                if key.startswith('model.visual.'): state[key[13:]]=f.get_tensor(key)
-    model.load_state_dict(state,strict=True,assign=True)
-    return model.eval().requires_grad_(False).to('cuda',dtype=torch.bfloat16)
+    def adjust(self,batch,elapsed):
+        load=vf.psutil.cpu_percent()
+        free=vf.psutil.virtual_memory().available/GiB
+        with self.lock:
+            change=self.budget.observe(elapsed,batch.wait['cpu'],load,free)
+            batch.loader_limit=self.budget.limit
+            batch.cpu_peak=self.cpu_peak
+            self.cpu_peak=self.cpu_active
+            if change:
+                self.lock.notify_all()
+        batch.pressure=(elapsed,load,free,self.budget.last_change)
+        if change:
+            print(f'CPU slots {change[0]} -> {change[1]} | {change[2]}',flush=True)
 
-def fit(rgb):
-    h,w=rgb.shape[:2]; scale=SIZE/max(h,w)
-    h,w=max(1,round(h*scale)),max(1,round(w*scale))
-    y,x=(SIZE-h)//2,(SIZE-w)//2
-    result=np.full((SIZE,SIZE,3),127,np.uint8)
-    result[y:y+h,x:x+w]=cv2.resize(rgb,(w,h),interpolation=cv2.INTER_AREA)
-    return result
+    def decode(self,item,device,pool):
+        task,row = item
+        # Use the verified size of each clip, with a conservative fallback.
+        area = self.how2sign_area.get(row['id'],1920*1080) if row['dataset']=='how2sign' else 224*224
+        cost = 192*2**20 + 2*area*row.get('frames',0)
+        if task=='words': cost = GiB
+        if task=='alphabet': cost = 32*2**20
+        cpu=device=='cpu'
+        ticket=object()
+        with self.lock:
+            # Start CPU work in order. Otherwise new jobs can starve early
+            # clips when the pool shrinks. Hardware lanes only share the RAM gate.
+            if cpu: self.waiting.append(ticket)
+            try:
+                while True:
+                    if cpu and (self.waiting[0] is not ticket or self.cpu_active>=self.budget.limit):
+                        self.lock.wait()
+                        continue
+                    available=vf.psutil.virtual_memory().available
+                    self.min_ram=min(self.min_ram,available)
+                    if available > RESERVE_RAM+2*GiB+self.pending+cost: break
+                    if not self.active: raise MemoryError('RAM reserve prevents decode. Resume when available.')
+                    self.lock.wait(.25)
+                self.pending+=cost
+                self.active+=1
+                if cpu:
+                    self.cpu_active+=1
+                    self.cpu_peak=max(self.cpu_peak,self.cpu_active)
+                self.peak=max(self.peak,self.active)
+            finally:
+                if cpu:
+                    self.waiting.remove(ticket)
+                    if self.waiting and self.cpu_active<self.budget.limit: self.lock.notify_all()
+        try:
+            return pool.read(item,device)
+        finally:
+            with self.lock:
+                self.pending-=cost
+                self.active-=1
+                if cpu: self.cpu_active-=1
+                self.lock.notify_all()
 
-def decode(item):
-    task,row=item
-    p=DATA/row['path']
-    if row.get('member'):
-        if getattr(THREAD,'path',None)!=p:
-            if hasattr(THREAD,'archive'): THREAD.archive.close()
-            THREAD.archive=zipfile.ZipFile(p);THREAD.path=p
-        raw=THREAD.archive.read(row['member'])
-    else: raw=p.read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=row['sha256']: raise ValueError('Changed source '+str(row['id']))
-    if task=='alphabet':
-        with Image.open(io.BytesIO(raw)) as im:
-            rgb=fit(np.asarray(im.convert('RGB')))
-        return np.stack([rgb,rgb]),[0],[0.0]
-    with av.open(io.BytesIO(raw)) as stream:
-        video=stream.streams.video[0]
-        video.codec_context.thread_count=1
-        # Keep the whole timeline. Select nearest decoded timestamps including endpoints.
-        frames=list(stream.decode(video))
-        if not frames: raise ValueError(row['id'])
-        times=np.array([f.time if f.time is not None else i/float(video.average_rate or 25)
-                        for i,f in enumerate(frames)])
-        times-=times[0]
-        if not np.isfinite(times).all() or np.any(np.diff(times)<0): raise ValueError(row['id'])
-        count=min(32 if task=='sentences' else 16,max(2,len(frames)//2*2))
-        positions=np.linspace(0,times[-1],count)
-        ids=[int(abs(times-p).argmin()) for p in positions]
-        images=[fit(frames[i].to_ndarray(format='rgb24')) for i in ids]
-        return np.stack(images),ids,times[ids].tolist()
+    def check_gpu(self):
+        free,_=vf.torch.cuda.mem_get_info()
+        free=min(free,nv.nvmlDeviceGetMemoryInfo(self.gpu).free)
+        self.min_gpu=min(self.min_gpu,free)
+        if free < RESERVE_GPU+GiB: raise MemoryError('VRAM guard. Resume when available.')
+        vf.guard()
+        return free
 
-def rows(task):
-    with (SELECTION/(task+'_train.jsonl')).open(encoding='utf8') as f:
-        for line in f: yield task,json.loads(line)
+def pending(directory, validation=False):
+    groups = vc.batches(vf.BLOCK) if validation else schedule(vf.rows,vf.BLOCK)
+    for task,idx,items in groups:
+        if validation and any(row.get('split', 'val') != 'val' for _,row in items):
+            raise ValueError('Unexpected split in validation manifest')
+        folder = directory/task if validation else directory
+        if validation:
+            folder.mkdir(exist_ok=True, parents=True)
+        target=folder/f'{task}-{idx:06}.safetensors'
+        exists=target.exists()
+        if exists:
+            with vf.safe_open(target,framework='pt') as f:
+                meta=f.metadata()
+                rows=json.loads(meta['rows'])
+                if meta['revision']!=vf.REV or len(f.keys())!=len(items) or [r[3] for r in rows]!=[i[1]['sha256'] for i in items]:
+                    raise ValueError(f'Mismatched cache at {target}')
+                for i,row in enumerate(rows):
+                    tensor=f.get_slice(str(i))
+                    if tensor.get_dtype()!='BF16' or tensor.get_shape()!=[row[4][0]*49,4096]:
+                        raise ValueError(f'Invalid feature at {target} row {i}')
+        yield target,items,exists
 
-def signature():
-    h=hashlib.sha256(REV.encode())
-    h.update(Path(__file__).read_bytes())
-    for path in sorted(SELECTION.glob('*_train.jsonl')): h.update(path.read_bytes())
-    return h.hexdigest()
+def check_existing(sample,items,model,processor):
+    group=[vf.decode(i) for i in items[:4]]
+    out,grid=vf.encode(model,processor,group,gpu_processor=True)
+    with vf.safe_open(sample,framework='pt') as f:
+        old=vf.torch.cat([f.get_tensor(str(i)) for i in range(len(group))])
+        if not vf.torch.equal(out,old): raise ValueError('Feature parity failure')
+        meta=json.loads(f.metadata()['rows'])[:4]
+        if any(r[4:]!=[g,d[1],d[2]] for r,g,d in zip(meta,grid,group)):
+            raise ValueError('Timing parity failure')
+    print('Verified first 4 cached tensors, timestamps and grids | exact match',flush=True)
 
-def encode(model,processor,decoded):
-    videos=[torch.from_numpy(d[0]).permute(0,3,1,2) for d in decoded]
-    inputs=processor(videos=videos,do_sample_frames=False,do_resize=False,
-                     cap_pixels_per_frame=False,return_tensors='pt')
-    grid=inputs.video_grid_thw
-    values=inputs.pixel_values_videos.to('cuda',dtype=torch.bfloat16)
-    output=model(values,grid_thw=grid.cuda()).pooler_output
-    assert output.shape==(sum(len(v)//2*49 for v in videos),4096)
-    if not torch.isfinite(output).all(): raise ValueError('Nonfinite features')
-    return output.cpu(),grid.tolist()
+def clock_text(seconds):
+    minutes,seconds=divmod(max(0, round(seconds)),60)
+    hours,minutes=divmod(minutes,60)
+    return f'{hours:02}:{minutes:02}:{seconds:02}'
 
-def publish(folder,items,results,model,processor,probe=False):
-    tensors={};metadata=[]
-    for start in range(0,len(items),4):
-        group=results[start:start+4]
-        features,grids=encode(model,processor,group)
-        if probe:
-            ref,_=encode(model,processor,group[:1])
-            score=torch.nn.functional.cosine_similarity(features[:len(ref)].float(),ref.float()).mean().item()
-            print('Batch vs single cosine',score)
-            assert score>.995
-        off=0
-        for offset,(_,ids,ts) in enumerate(group):
-            task,r=items[start+offset]; grid=grids[offset]
-            n=int(np.prod(grid))//4
-            tensors[str(start+offset)]=features[off:off+n].clone()
-            metadata.append([task,r['dataset'],r['id'],r['sha256'],grid,ids,ts])
-            off+=n
-        guard()
-    tmp=folder.with_suffix('.partial')
-    save_file(tensors,str(tmp),metadata={'rows':json.dumps(metadata),'revision':REV})
-    with tmp.open('r+b') as stream: os.fsync(stream.fileno())
-    with safe_open(tmp,framework='pt') as f:
-        assert len(f.keys())==len(items)
-        assert torch.equal(f.get_tensor('0'),tensors['0'])
-    os.replace(tmp,folder)
 
-@torch.inference_mode()
-def main(probe):
-    if not torch.cuda.is_available(): raise RuntimeError('CUDA required')
-    guard()
-    torch.cuda.set_per_process_memory_fraction(min(.35,(torch.cuda.mem_get_info()[0]-2.3*2**30)/torch.cuda.mem_get_info()[1]))
-    model=load_vision()
-    processor=Qwen3VLVideoProcessor.from_pretrained(DEST,local_files_only=True)
-    directory=OUT/signature()
+class Progress:
+    def __init__(self,total,gate,directory,folder=None):
+        self.gate=gate
+        self.directory=directory
+        self.total=total
+        self.done=self.fresh=0
+        self.counts=Counter()
+        self.by_dataset=Counter()
+        self.folder=folder or vf.RUN/'cache'
+        self.per_task=Counter()
+        self.folder.mkdir(parents=True,exist_ok=True)
+        self.start=self.last=None
+        self.printed=0
+        self.task=None
+        self.history=deque(maxlen=60)
+
+    def begin(self):
+        self.start=self.last=time.monotonic()
+        self.history.append((self.start,0))
+        print(f'Committed {self.done:,}/{self.total:,} | CPU {MAX_WORKERS} loaders + NVDEC + Radeon | RTX BF16 x4 | {WRITE_WORKERS} writers, {WRITE_DEPTH} slots',flush=True)
+        print('Elapsed  | Dataset | Committed / total | Rate | ETA (h:m:s) | Clips by decoder | GPU | G free',flush=True)
+
+    def record(self,items,batch):
+        label=owner(items)
+        now=time.monotonic()
+        self.last=now
+        self.done+=len(items)
+        self.fresh+=len(items)
+        self.per_task[items[0][0]]+=len(items)
+        self.counts.update(batch.counts)
+        self.by_dataset.update(r['dataset'] for _,r in items)
+        self.history.append((now,self.fresh))
+        start,initial=self.history[0]
+        rate=(self.fresh-initial)/max(.01,now-start)
+        eta=(self.total-self.done)/rate
+        gpu=nv.nvmlDeviceGetUtilizationRates(self.gate.gpu).gpu
+        free=round(vf.cache_free()/GiB,1)
+        data=dict(task=items[0][0],completed=self.done,total=self.total,rows_s=round(rate,2),
+                  eta_hours=round(eta/3600,3),workers=batch.loader_limit,peak_workers=self.gate.peak,
+                  min_free_RAM_GiB=round(self.gate.min_ram/GiB,2),
+                  min_free_VRAM_GiB=round(self.gate.min_gpu/GiB,2),free_GiB=free)
+        details=dict(dataset=label,cpu=self.counts['cpu'],nvdec=self.counts['nvdec'],
+                     radeon=self.counts['radeon'],gpu_percent=gpu,
+                     elapsed=clock_text(now-self.start),eta=clock_text(eta))
+        elapsed,load,ram,reason=batch.pressure
+        tuning=dict(completed=self.done,dataset=label,limit=batch.loader_limit,ceiling=MAX_WORKERS,
+                    peak_cpu=batch.cpu_peak,cpu_pct=load,free_ram_GiB=round(ram,1),
+                    shard_s=round(elapsed,4),cpu_wait_s=round(batch.wait['cpu'],4),
+                    nvdec_wait_s=round(batch.wait['nvdec'],4),radeon_wait_s=round(batch.wait['radeon'],4),
+                    last_adjustment=reason)
+        status=self.folder/'progress.json'
+        tmp=status.with_suffix('.tmp')
+        counts={key:self.by_dataset[key] for key in ORDER}
+        tmp.write_text(json.dumps({**data,**details,'output':str(self.directory),'loaders':tuning,'by_dataset':counts}))
+        os.replace(tmp,status)
+        for file,fields in [('progress.csv',data),('decoder_progress.csv',{**data,**details}),
+                            ('loader_progress.csv',tuning),
+                            ('dashboard.csv',{**data,**details,'ceiling':MAX_WORKERS,**counts})]:
+            with (self.folder/file).open('a',newline='') as log:
+                w=csv.writer(log)
+                if not log.tell(): w.writerow(['time',*fields])
+                w.writerow([time.strftime('%Y-%m-%d %H:%M:%S'),*fields.values()])
+        if now-self.printed>=8 or self.done==self.total or self.fresh<=96 or label!=self.task:
+            print(f"{details['elapsed']} | {label} | {self.done:,}/{self.total:,} {self.done/self.total:.2%}"
+                  f" | {rate:.1f}/s | ETA {details['eta']} | CPU {details['cpu']} NV {details['nvdec']} AMD {details['radeon']}"
+                  f" | RTX {gpu}% | G {free:.0f} GiB",flush=True)
+            self.printed=now
+        self.task=label
+
+
+@vf.torch.inference_mode()
+def main(validation=False):
+    print('Sign2Speech V2 | Frozen BF16 feature cache only | CPU + NVDEC + Radeon | Training disabled',flush=True)
+    gate=Admission()
+    if not vf.torch.cuda.is_available(): raise RuntimeError('CUDA required')
+    free=gate.check_gpu()
+    _,total=vf.torch.cuda.mem_get_info()
+    budget=free-RESERVE_GPU-GiB  # Leave additional space for video decode outside PyTorch.
+    if budget<2*GiB: raise MemoryError('Waiting for more VRAM. Resume when available.')
+    vf.torch.cuda.set_per_process_memory_fraction(budget/total)
+    training=vf.OUT/vf.signature()
+    spec=vc.validation_worker_spec(training) if validation else None
+    directory=vc.output(spec) if validation else training
     directory.mkdir(exist_ok=True,parents=True)
-    status=RUN/'cache'/'progress.json'
-    status.parent.mkdir(parents=True,exist_ok=True)
-    tasks=['sentences','words','alphabet']
-    if probe:
-        items=[]
-        for task in tasks:
-            seen=set()
-            for pair in rows(task):
-                name=pair[1]['dataset']
-                if name not in seen: items.append(pair);seen.add(name)
-        publish(directory/'probe.safetensors',items,list(map(decode,items)),model,processor,True)
-        print('Verified',len(items),'datasets | GPU max allocated MiB',torch.cuda.max_memory_allocated()/2**20)
-        return
-    done=fresh=0; begin=time.monotonic()
-    total=sum(sum(1 for _ in rows(t)) for t in tasks)
-    with ThreadPoolExecutor(3) as pool:
-        for task in tasks:
-            for index,items in enumerate(itertools.batched(rows(task),BLOCK)):
-                target=directory/f'{task}-{index:06}.safetensors'
-                if target.exists():
-                    with safe_open(target,framework='pt') as f:
-                        assert [x[3] for x in json.loads(f.metadata()['rows'])]==[i[1]['sha256'] for i in items]
-                else:
-                    guard()
-                    publish(target,items,list(pool.map(decode,items)),model,processor)
-                    fresh+=len(items)
-                done+=len(items)
-                rate=fresh/max(time.monotonic()-begin,.01)
-                if fresh:
-                    data=dict(task=task,completed=done,total=total,rows_s=round(rate,2),
-                        eta_hours=round((total-done)/rate/3600,2),free_GiB=round(shutil.disk_usage(ROOT).free/2**30,1))
-                    tmp=status.with_suffix('.tmp')
-                    tmp.write_text(json.dumps(data))
-                    os.replace(tmp,status)
-                    if index%5==0 or done==total: print(' | '.join(f'{k} {v}' for k,v in data.items()),flush=True)
+    print(f'Input {vf.DATA} | Output {directory} | G free {vf.cache_free()/GiB:.1f} GiB',flush=True)
+    print('Loading frozen vision encoder and verifying committed shards...',flush=True)
+    model=vf.load_vision()
+    batch_spatial_attention(model)
+    processor=vf.Qwen3VLVideoProcessor.from_pretrained(vf.DEST,local_files_only=True)
+    streams=StreamEncoder(model,processor) if os.getenv('S2S_STREAMS','1')=='1' else None
+    total=(sum(spec['counts'].values()) if validation else
+           sum(sum(1 for _ in vf.rows(t)) for t in ('sentences','words','alphabet')))
+    progress=Progress(total,gate,directory,vc.log_folder(spec) if validation else None)
+    capture=Capture()
+    def low_memory():
+        return vf.psutil.virtual_memory().available < RESERVE_RAM + 2*GiB
+    with DecodePools(MAX_WORKERS,gate) as pool, BufferedWriter(
+            vf.commit, progress.record, progress.folder/'writer_pool.csv', WRITE_DEPTH,
+            WRITE_WORKERS, free_bytes=vf.cache_free) as writer:
+        checked=False
+        jobs=iter(pending(directory, validation))
+        q=deque()
+        while True:
+            while len(q)<3:
+                job=next(jobs,None)
+                if job is None: break
+                target,items,exists=job
+                if exists:
+                    writer.drain()  # Serialize resume accounting with completed writes.
+                    if not checked:
+                        check_existing(target,items,model,processor)
+                        checked=True
+                    progress.done+=len(items)
+                    progress.per_task[items[0][0]]+=len(items)
+                    progress.by_dataset.update(r['dataset'] for _,r in items)
+                    continue
+                if progress.start is None: progress.begin()
+                gate.check_gpu()
+                q.append((target,items,OrderedBatch(pool,items)))
+            if not q: break
+            target,items,batch=q.popleft()
+            writer.before_encode(low_memory)
+            gate.check_gpu()
+            started=time.monotonic()
+            if streams is not None:
+                tensors,metadata=streams.publish(target,items,batch,capture)
+            else:
+                tensors,metadata=vf.publish(target,items,batch,model,processor,
+                                            gpu_processor=True,writer=capture)
+            elapsed=time.monotonic()-started
+            gate.adjust(batch,elapsed)
+            if len(items)==vf.BLOCK:
+                # Disk catch-up bursts are not a measure of decoder demand.
+                pool.feedback(owner(items),elapsed)
+            batch.futures.clear()  # Do not retain decoded RGB clips in the output queue.
+            writer.submit(target,tensors,metadata,(items,batch))
+            del tensors,metadata
+        writer.drain()
+        if progress.done!=total: raise RuntimeError('Incomplete selection')
+    if validation:
+        vc.finish(spec, {'val-'+k:v for k,v in progress.per_task.items()})
+    print(f'Complete | {progress.done:,} BF16 examples committed | Training disabled',flush=True)
 
-if __name__=='__main__': main('--probe' in sys.argv)
+
+def cli(argv=None):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--probe', action='store_true')
+    mode.add_argument('--validation', action='store_true')
+    args = parser.parse_args(argv)
+    if args.probe:
+        return vf.main(True)
+    return main(validation=args.validation)
+
+
+if __name__=='__main__':
+    cli()

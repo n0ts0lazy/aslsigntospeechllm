@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign2Speech • V2 memory planner</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1130px;background:#f4f6f4;color:#142c31;font:16px/1.5 system-ui;padding:34px 4%}h1{font-size:clamp(28px,4vw,48px);letter-spacing:-.055em;margin:6px 0}h2{font-size:20px;letter-spacing:-.025em}small,.small{font-size:13px;color:#486464}header{border-left:5px solid #147569;padding-left:22px;margin:12px 0 30px}header small{letter-spacing:2px;font-weight:750}section{background:white;border:1px solid #d8e3de;border-radius:16px;padding:20px;margin:16px 0}section h2{margin:0 0 16px}.controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}label{font-weight:600;font-size:13px}select,input{width:100%;padding:10px;background:#f5f9f6;border:1px solid #aecac0;border-radius:7px;font-size:14px;color:#143a34;margin:4px 0}a{color:#10645c;text-underline-offset:3px}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px}td,th{text-align:right;padding:11px 8px;border-bottom:1px solid #e2eae6;font-variant-numeric:tabular-nums}td:first-child,th:first-child{text-align:left}th{font-size:12px;color:#415859}.scroll{overflow:auto}.ok{color:#116856}.warn{color:#a23c1b}tr:first-child td{font-weight:650}p{margin:8px 0}.banner{background:#153c42;color:white;padding:18px;border-radius:12px;margin-top:16px}.banner a{color:#b1e8da}.bar{height:9px;width:100px;border-radius:3px;display:inline-block;background:#e5efee;overflow:hidden}.bar i{height:100%;display:block;background:#1d8977}.warn i{background:#c65b32}summary{cursor:pointer;font-weight:650}
+</style>
+<header><small>SIGN2SPEECH / V2 &nbsp; • &nbsp; 15 DEC 2026</small><h1>Qwen3.5-9B Base</h1>
+<p>Native context defaults to 262,144 tokens. Compare active memory for simultaneous video sessions under an 8 GB GPU ceiling.</p></header>
+<section><h2>Vocabulary and runtime</h2><div class="controls">
+<label>Vocabulary rows<select id="vocab"><option>248320</option><option selected>147456</option><option>131072</option><option>98304</option><option>65536</option><option>39815</option></select></label>
+<label>Context limit per session<select id="limit"><option>262144</option><option>131072</option><option>65536</option></select></label>
+<label>Active tokens per session<input id="tokens" type="number" min="1" max="262144" value="4096"></label>
+<label>Concurrent sessions<input id="batch" type="number" min="1" max="64" value="2"></label>
+<label>KV on GPU · %<input id="resident" type="number" min="0" max="100" value="100"></label>
+<label>Runtime and buffers · MiB<input id="runtime" type="number" min="0" max="65536" value="2048"></label>
+<label>Recurrent state · MiB/session<input id="state" type="number" min="0" max="4096" value="50"></label>
+<label>Extra FP16 parameters · millions<input id="extra" type="number" min="0" max="1000" value="16"></label></div>
+<p><button id="base">Two short sessions</button> <button id="full">Fill one context</button> <button id="half">Two 64K sessions</button></p>
+<div class="banner" id="info" aria-live="polite"></div></section>
+<section><h2>Estimated GPU memory · decimal GB</h2><div class="scroll"><table><thead><tr><th>Decoder</th><th>Saved</th><th>All weights</th><th>Total GPU</th><th>Margin</th><th>GPU budget</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p>Positive margin means the scenario fits arithmetically. Measure video prefill, generation and reload peaks. Increase runtime buffers for parallel requests, extra beams and reasoning features where needed.</p></section>
+<section><h2>Assumptions</h2><p>Published file sizes approximate decoder and Q8 vision weights. Vocabulary savings account for both untied matrices. Active tokens include history, video, prompts, reasoning and output. Full attention uses 32 KiB per token at FP16 for one beam. The planner assumes on-demand allocation. For preallocated caches use the full context setting and fill it.</p>
+<p>CPU cache placement is hypothetical until the backend is tested. Host KV excludes transfer buffers and other system memory. Account for GPU staging in runtime. <a href="VOCABULARY.md">Audit</a> · <a href="V2_ARCHITECTURE.md">Architecture</a> · <a href="V2_TRAINING_STRATEGY.md">Training strategy</a></p></section>
+<script>
+const get=id=>document.getElementById(id),cap=8e9,gb=n=>(n/1e9).toFixed(3);
+function render(){
+ const num=id=>Math.max(+get(id).min,Math.min(+get(id).max,+get(id).value||0));
+ const removed=248320-Number(get('vocab').value),batch=Math.floor(num('batch')),t=Math.floor(num('tokens'));
+ if(t>Number(get('limit').value)){get('info').textContent='Active tokens exceed the configured context. Adjust either setting.';get('rows').innerHTML='';return}
+ const kv=t*32768*batch,gpu=kv*num('resident')/100,other=(num('state')*batch+num('runtime'))*2**20;
+ get('info').textContent='GPU KV '+gb(gpu)+' GB   |   Host KV '+gb(kv-gpu)+' GB   |   '+batch+' × '+t.toLocaleString()+' active tokens';
+ get('rows').innerHTML=[['Q4_K_M',5629109312,5664],['IQ3_M',4415382848,5120]].map(([name,d,r])=>{
+ const save=removed*r,w=d+624229472+num('extra')*2e6-save,total=w+gpu+other,k=total<cap?'ok':'warn';
+ return '<tr><td>'+name+'</td><td>'+gb(save)+'</td><td>'+gb(w)+'</td><td>'+gb(total)+'</td><td class="'+k+'">'+gb(cap-total)+'</td><td><span class="bar '+k+'"><i style="width:'+Math.min(100,total/cap*100)+'%"></i></span></td></tr>'
+ }).join('')
+}
+function preset(t,n){get('tokens').value=t;get('batch').value=n;render()}
+get('base').onclick=()=>preset(4096,2);get('full').onclick=()=>preset(+get('limit').value,1);get('half').onclick=()=>preset(65536,2);
+document.querySelectorAll('input,select').forEach(el=>el.addEventListener('input',render));render()
+</script></html>
