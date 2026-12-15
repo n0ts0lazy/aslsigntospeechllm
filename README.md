@@ -1,5 +1,7 @@
 # ASL Sign to Speech LLM
 
+See [Inference engine and demo tasks](teammate.md) to start development on CPU with synthetic clips.
+
 V2 is a Windows research pipeline for continuous ASL video to English. It currently covers dataset preparation, selection, vocabulary auditing, frozen Qwen3.5-9B-Base feature extraction and recovery utilities. Model training has not started. This repository contains source, setup instructions and the [dataset catalogue](dataset_catalogue.csv). Downloaded weights, media, caches, personal run state and generated manifests stay local.
 
 ## Setup
