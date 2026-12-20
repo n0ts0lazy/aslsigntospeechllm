@@ -76,7 +76,9 @@ class _Job:
     request_id: str = field(default_factory=lambda: str(uuid4()))
     started: float = field(default_factory=time.perf_counter)
     future: Future = field(default_factory=Future)
+    decoding: Future | None = None  # Set once admitted. Done means the video file is closed.
     clip: PreparedClip | None = None
+    running: bool = False
 
 
 class Ticket:
@@ -91,6 +93,20 @@ class Ticket:
 
     def done(self) -> bool:
         return self._job.future.done()
+
+    @property
+    def state(self) -> str:
+        """``queued`` (including decoding), ``running`` in the backend, or ``finished``."""
+        if self.done():
+            return "finished"
+        return "running" if self._job.running else "queued"
+
+    def file_released(self) -> bool:
+        """Whether the engine is done with the video file, so it can be deleted.
+
+        A cancelled request settles at once, but its decoder may need a moment to stop.
+        """
+        return self._job.decoding is None or self._job.decoding.done()
 
     def result(self, timeout: float | None = None) -> TranslationResult:
         """Wait for the outcome. Raises TimeoutError without cancelling the request."""
@@ -122,6 +138,16 @@ class InferenceEngine:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+    @property
+    def backend_name(self) -> str:
+        return self._backend.name
+
+    @property
+    def pending(self) -> int:
+        """Number of unfinished requests from every caller."""
+        with self._changed:
+            return len(self._jobs)
 
     def submit(
         self,
@@ -229,7 +255,7 @@ class InferenceEngine:
             session.pending.append(job)
             session.last_used = time.monotonic()
         self._jobs.append(job)
-        self._decoders.submit(self._decode, job)
+        job.decoding = self._decoders.submit(self._decode, job)
 
     def _admit_when_free(self, job: _Job, session: _Session | None) -> None:
         with self._changed:
@@ -274,6 +300,8 @@ class InferenceEngine:
         if job.future.done():
             return False
         clip, job.clip = job.clip, None  # Release pixels once nothing else needs them.
+        if job.decoding is not None:
+            job.decoding.cancel()  # No effect once decoding has started.
         if job in self._jobs:
             self._jobs.remove(job)
         if job.session is not None:
@@ -337,6 +365,8 @@ class InferenceEngine:
                     timeout = self._expire_sessions()
                     self._changed.wait(None if timeout is None else min(timeout, threading.TIMEOUT_MAX))
                 options = batch[0][0].options
+                for job, _ in batch:
+                    job.running = True
             self._run_batch(batch, options)
             del batch
 

@@ -317,6 +317,30 @@ class SchedulingTests(EngineTestCase):
             ticket.cancel()
             self.assertTrue(stopped.wait(WAIT))
 
+    def test_ticket_reports_progress_and_when_its_file_is_free(self) -> None:
+        decoding, finish = threading.Event(), threading.Event()
+
+        def prepare(path, options, *, session_id=None, should_stop=None):
+            if path == "held":
+                decoding.set()
+                finish.wait(WAIT)
+            return self.prepare(path, options)
+
+        with mock.patch("inference.engine.prepare_clip", side_effect=prepare):
+            with self.gated(decode_workers=1) as (engine, backend):
+                running = engine.submit("a")
+                backend.wait_entered()
+                held, waiting = engine.submit("held"), engine.submit("b")
+                self.assertTrue(decoding.wait(WAIT))
+                self.assertEqual([running.state, held.state, engine.pending], ["running", "queued", 3])
+                held.cancel()
+                waiting.cancel()
+                self.assertEqual((held.state, engine.pending), ("finished", 1))
+                self.assertFalse(held.file_released())  # Its decoder is still using the file.
+                self.assertTrue(waiting.file_released())  # Never started.
+                finish.set()
+                self.until(held.file_released)
+
     def test_close_settles_unfinished_requests(self) -> None:
         with self.gated() as (engine, backend):
             tickets = [engine.submit("a", session_id="s"), engine.submit("b", session_id="s")]

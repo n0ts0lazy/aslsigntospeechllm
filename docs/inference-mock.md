@@ -17,7 +17,8 @@ uv pip install --python .venv-inference/Scripts/python.exe -r requirements-infer
 
 ## Try it offline
 
-Generate a short, local fixture and run it through the CLI:
+Generate a short, local fixture and run it through the CLI. There is also an
+[upload page](upload-demo.md).
 
 ```powershell
 .\.venv-inference\Scripts\python.exe -m inference.fixture sample.mp4
@@ -87,7 +88,9 @@ with InferenceEngine("mock", EngineConfig(queue_capacity=8)) as engine:
 ```
 
 `submit` returns `queue_full` when there is no space. `engine.translate` waits
-for space instead. Keep the video file in place until its result arrives.
+for space instead. `ticket.state` is `queued`, `running` or `finished`. Keep the
+video file in place until `ticket.file_released()` is true, because a cancelled
+request settles before its decoder has closed the file.
 
 | `EngineConfig` | Default | Limit |
 | --- | --- | --- |
