@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Callable
 
 import av
 import cv2
@@ -52,7 +53,14 @@ def _upright(rgb: np.ndarray, turns: int) -> np.ndarray:
     return np.ascontiguousarray(np.rot90(rgb, turns)) if turns else rgb
 
 
-def _timeline(path: Path, options: TranslateOptions) -> tuple[list[float], int, int, int]:
+def _check_stop(should_stop: Callable[[], bool] | None) -> None:
+    if should_stop is not None and should_stop():
+        raise InferenceInputError("cancelled", "The request was cancelled.")
+
+
+def _timeline(
+    path: Path, options: TranslateOptions, should_stop: Callable[[], bool] | None = None
+) -> tuple[list[float], int, int, int]:
     """Decode once for timing only, bounding frame count before keeping any pixels.
 
     Returns normalized timestamps, upright display width and height, and the
@@ -68,6 +76,7 @@ def _timeline(path: Path, options: TranslateOptions) -> tuple[list[float], int, 
             stream.codec_context.thread_count = 1
             fallback_rate = float(stream.average_rate or 25)
             for index, frame in enumerate(container.decode(stream)):
+                _check_stop(should_stop)
                 if index >= options.max_decoded_frames:
                     raise InferenceInputError(
                         "too_many_frames", "The submitted video exceeds the configured decoded-frame limit."
@@ -115,23 +124,32 @@ def _fit_rgb(rgb: np.ndarray) -> np.ndarray:
     return result
 
 
-def prepare_clip(clip: str | Path, options: TranslateOptions, *, session_id: str | None = None) -> PreparedClip:
+def prepare_clip(
+    clip: str | Path,
+    options: TranslateOptions,
+    *,
+    session_id: str | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> PreparedClip:
     """Validate and prepare one clip. Every failure is raised as InferenceInputError.
 
     The clip is decoded twice: first for timing and limits, then keeping only the
-    selected frames, so memory stays bounded for long uploads.
+    selected frames, so memory stays bounded for long uploads. ``should_stop`` is
+    polled for every frame so a cancelled request frees its decoder quickly.
     """
     try:
-        return _prepare(Path(clip), options, session_id)
+        return _prepare(Path(clip), options, session_id, should_stop)
     except InferenceInputError:
         raise
     except Exception as error:  # Media failures must never be reported as backend failures.
         raise InferenceInputError("media_processing_failed", "The submitted video could not be processed.") from error
 
 
-def _prepare(path: Path, options: TranslateOptions, session_id: str | None) -> PreparedClip:
+def _prepare(
+    path: Path, options: TranslateOptions, session_id: str | None, should_stop: Callable[[], bool] | None
+) -> PreparedClip:
     _validate_file(path, options)
-    timestamps, width, height, turns = _timeline(path, options)
+    timestamps, width, height, turns = _timeline(path, options, should_stop)
     indices = _sample_indices(timestamps)
     needed = set(indices)
     last_needed = max(needed)
@@ -141,6 +159,7 @@ def _prepare(path: Path, options: TranslateOptions, session_id: str | None) -> P
             stream = container.streams.video[0]
             stream.codec_context.thread_count = 1
             for index, frame in enumerate(container.decode(stream)):
+                _check_stop(should_stop)
                 if index in needed:
                     decoded[index] = _fit_rgb(_upright(frame.to_ndarray(format="rgb24"), turns))
                 if index >= last_needed:

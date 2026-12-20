@@ -17,7 +17,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the Sign2Speech inference harness.")
     parser.add_argument("clips", nargs="+", help="Pre-segmented video clips to process")
     parser.add_argument("--backend", default="mock", help="Inference backend (only 'mock' is bundled)")
-    parser.add_argument("--session-id", help="Optional caller-provided session identifier")
+    parser.add_argument("--session-id", help="Treat the clips as turns of one session, for this command only")
     parser.add_argument("--max-duration", type=float, help="Reject clips longer than this many seconds")
     args = parser.parse_args(argv)
     options = {"max_duration_seconds": args.max_duration} if args.max_duration is not None else None

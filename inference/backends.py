@@ -12,7 +12,12 @@ class InferenceBackend(Protocol):
     name: str
 
     def translate(self, clip: PreparedClip, options: TranslateOptions) -> str:
-        """Return English text for a prepared clip or raise an actionable error."""
+        """Return English text for a prepared clip or raise an actionable error.
+
+        Earlier session turns are in ``clip.history``. A backend may also define
+        ``translate_batch(clips, options)``, returning one text per clip in order.
+        The engine then calls that instead, and an exception fails the whole batch.
+        """
 
 
 class MockBackend:

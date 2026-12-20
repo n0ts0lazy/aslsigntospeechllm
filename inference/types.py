@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 
@@ -30,7 +30,7 @@ class TranslateOptions:
         if isinstance(value, cls):
             return value
         if isinstance(value, dict):
-            known = {field.name for field in fields(cls)}
+            known = {item.name for item in fields(cls)}
             unknown = set(value) - known
             if unknown:
                 raise ValueError(f"Unknown inference options: {', '.join(sorted(unknown))}")
@@ -71,6 +71,7 @@ class TranslationResult:
     text: str | None = None
     error: InferenceError | None = None
     media: MediaMetadata | None = None
+    history_turns: int | None = None  # Earlier session turns used as context.
     schema_version: str = SCHEMA_VERSION
 
     @property
@@ -84,8 +85,21 @@ class TranslationResult:
 
 @dataclass(frozen=True)
 class PreparedClip:
-    """Internal media representation passed to a backend after validation."""
+    """Internal media representation passed to a backend after validation.
 
-    frames: Any
+    ``history`` holds the session's earlier turns, oldest first. Pixels, text and
+    session identifiers are left out of ``repr`` so they cannot reach a log.
+    """
+
+    frames: Any = field(repr=False)
     metadata: MediaMetadata
-    session_id: str | None = None
+    session_id: str | None = field(default=None, repr=False)
+    history: tuple[Turn, ...] = field(default=(), repr=False)
+
+
+@dataclass(frozen=True)
+class Turn:
+    """One finished session turn: the clip with its visual context, and its text."""
+
+    clip: PreparedClip
+    text: str = field(repr=False)
