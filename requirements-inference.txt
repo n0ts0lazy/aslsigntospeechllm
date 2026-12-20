@@ -1,0 +1,7 @@
+# CPU-only dependencies for the mock inference harness.
+# Pinned to the versions in requirements-v2.txt, which built the V2 training cache.
+# PyAV decides the decoded RGB values and OpenCV the INTER_AREA resize, so change
+# these only together with that file. PyAV 16 decodes 10-bit HEVC to different pixels.
+av==19.1.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
