@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import random
 from collections import defaultdict, deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -18,6 +19,8 @@ from download_qwen import REV
 from storage_paths import SELECTION
 
 BLOCK = 32
+PREFETCH_CLIPS = 64
+_worker_pools = ContextVar("worker_pools", default=None)
 TASKS = ("sentences", "words", "alphabet")
 PROMPTS = {
     "sentences": "Translate this American Sign Language video into English. Return only the translation.",
@@ -146,45 +149,129 @@ def checked_clip(row, features, grid, indices, times):
 def read_clip(folder, row):
     """Open the correct original shard, touching just this sample's tensor pages."""
     if row.split != "train":
-        raise ValueError("Only training examples belong to the cache")
+        raise ValueError("Training reader accepts only training rows")
+    return _read_feature(folder, row)
+
+
+def read_validation_clip(root, row):
+    """Read by original validation offset, even when the pilot selects a subset."""
+    if row.split != "val" or row.task not in ("sentences", "words"):
+        raise ValueError("Expected a validation row")
+    return _read_feature(root / row.task, row)
+
+
+def _read_feature(folder, row):
     slot = row.index % BLOCK
     with safe_open(folder / row.shard, framework="pt", device="cpu") as shard:
-        meta = shard.metadata()
-        rows = json.loads(meta["rows"])
-        if meta["revision"] != REV or len(rows) != len(shard.keys()):
-            raise ValueError("Cache revision or row count mismatch")
-        entry = rows[slot]
-        if entry[:4] != [row.task, row.source, row.record["id"], row.record["sha256"]]:
-            raise ValueError(f"Manifest mismatch at {row.shard} row {slot}")
-        return checked_clip(row, shard.get_tensor(str(slot)), *entry[4:])
+        return _from_shard(shard, _metadata(shard), slot, row)
+
+
+def _metadata(shard):
+    meta = shard.metadata()
+    rows = orjson.loads(meta["rows"])
+    if meta["revision"] != REV or len(rows) != len(shard.keys()):
+        raise ValueError("Cache revision or row count mismatch")
+    return rows
+
+
+def _from_shard(shard, rows, slot, row):
+    entry = rows[slot]
+    if entry[:4] != [row.task, row.source, row.record["id"], row.record["sha256"]]:
+        raise ValueError(f"Manifest mismatch at {row.shard} row {slot}")
+    return checked_clip(row, shard.get_tensor(str(slot)), *entry[4:])
+
+
+def iter_evaluation_features(training, split, task):
+    """Stream one held-out task in manifest order without targets or any video decoder."""
+    import validation_cache as vc
+    if split not in ("val", "test") or task not in vc.TASKS:
+        raise ValueError("Expected a held-out sentence or word split")
+    test = split == "test"
+    root = vc.validated_folder(training, test=test)
+    for kind, index, items in vc.batches(BLOCK, test=test):
+        if kind != task:
+            continue
+        path = root / task / f"{task}-{index:06}.safetensors"
+        with safe_open(path, framework="pt", device="cpu") as shard:
+            metadata = _metadata(shard)
+            if len(metadata) != len(items):
+                raise ValueError(f"Incorrect row count in {path.name}")
+            for slot, (_, record) in enumerate(items):
+                if record.get("split", split) != split:
+                    raise ValueError(f"Incorrect split in {path.name}")
+                row = Row(task, split, index * BLOCK + slot, record, "")
+                yield _from_shard(shard, metadata, slot, row)
+
+
+@contextmanager
+def training_io():
+    """Own reader and upload threads for the entire supervised worker lifetime."""
+    with ExitStack() as stack:
+        pools = {}
+        token = _worker_pools.set((stack, pools))
+        try:
+            yield
+        finally:
+            _worker_pools.reset(token)
+
+
+@contextmanager
+def io_pool(role, workers):
+    # The sampler owns this context. Only the submitted work runs off-thread.
+    owner = _worker_pools.get()
+    if owner is None:
+        # Standalone tools must release their threads when the iterator closes.
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=role) as pool:
+            yield pool
+        return
+    stack, pools = owner
+    key = role, workers
+    if key not in pools:
+        pools[key] = stack.enter_context(ThreadPoolExecutor(max_workers=workers,
+                                                           thread_name_prefix=role))
+    yield pools[key]
 
 
 def prefetch(rows, read, workers, depth):
-    """Keep reads ordered and bounded. Reducing depth drains existing futures first."""
+    """Queue raw clips in sampler order. Keep alignment and CUDA out of this pool."""
     if not 1 <= workers <= 20:
         raise ValueError("Expected 1–20 reader threads")
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    ceiling = PREFETCH_CLIPS if _worker_pools.get() is not None else 2 * workers
+    with io_pool("ASL-read", workers) as pool:
         source = iter(rows)
         pending = deque()
+        exhausted = False
+
+        def fill(limit):
+            nonlocal exhausted
+            while not exhausted and len(pending) < limit:
+                try:
+                    row = next(source)
+                except StopIteration:
+                    exhausted = True
+                    break
+                pending.append(pool.submit(read, row))
+
         try:
-            while True:
-                while len(pending) < max(1, min(2 * workers, depth())):
-                    row = next(source, None)
-                    if row is None:
-                        break
-                    pending.append(pool.submit(read, row))
-                if not pending:
-                    return
-                yield pending.popleft().result()
+            fill(max(1, min(ceiling, depth())))
+            while pending:
+                ready = pending.popleft().result()
+                # Refill before yielding the last clip of a window so all 64
+                # reads can overlap the next update. Shrink by draining first.
+                fill(max(1, min(ceiling, depth())))
+                yield ready
+                del ready
         finally:
             for future in pending:
                 future.cancel()
+            wait([future for future in pending if not future.cancelled()])
 
 
 class Prompt:
     """Use the installed native chat template and direct-answer mode for ASL tasks."""
     def __init__(self, tokenizer):
         self.tok = tokenizer
+        self.sentence_history_dropout = 0.0
         self.eos = tokenizer.eos_token_id
         self.pad = tokenizer.pad_token_id
         self.image = tokenizer.convert_tokens_to_ids("<|image_pad|>")
@@ -204,6 +291,8 @@ class Prompt:
             self.templates[task] = template.split(marker)
 
     def encode(self, clip, *, with_target):
+        if with_target and clip.row.split == "test":
+            raise ValueError("Test features are generation-only")
         task = clip.row.task
         before, after = self.templates[task]
         if task == "alphabet":
@@ -260,4 +349,10 @@ class Prompt:
                     features=[c.features for c in clips], grids=grids)
         if with_target:
             data["labels"] = labels
+            if self.sentence_history_dropout:
+                rates = [self.sentence_history_dropout
+                         if c.row.split == "train" and c.row.task == "sentences" else 0.
+                         for c in clips]
+                if any(rates):
+                    data["history_dropout"] = torch.tensor(rates, dtype=torch.float32)
         return data

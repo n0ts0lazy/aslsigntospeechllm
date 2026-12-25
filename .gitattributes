@@ -1,2 +1,6 @@
 vision_features.py text eol=lf
 cache_attention.py text eol=lf
+*.py text eol=lf
+*.ps1 text eol=lf
+*.txt text eol=lf
+*.md text eol=lf

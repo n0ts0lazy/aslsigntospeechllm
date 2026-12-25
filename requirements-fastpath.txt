@@ -1,0 +1,4 @@
+triton-windows==3.8.0.post29
+fla-core==0.6.1
+flash-linear-attention==0.6.1
+einops==0.8.2

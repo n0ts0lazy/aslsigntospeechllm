@@ -1,4 +1,4 @@
-"""One supervised Qwen pilot epoch only. Importing this file never starts a job."""
+"""Shared training steps and a strictly one-epoch pilot worker."""
 from __future__ import annotations
 
 import gc
@@ -9,20 +9,25 @@ import math
 import os
 import random
 import time
+from contextlib import contextmanager
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 
 import psutil
 import torch
 
-from control import ROOT, RUN
+from control import ROOT, RUN, MEMORY_EXIT
 from download_qwen import DEST, REV
 from epochs import EpochStore, digest
 from storage_paths import FEATURES, SELECTION
 from train_dashboard import Telemetry
-from train_data import Prompt, checked_clip, pilot, prefetch, read_clip
+from train_data import (Prompt, checked_clip, pilot, prefetch, read_clip, read_validation_clip,
+                        training_io)
+import validation_cache as vc
 from train_model import MODEL_SETTINGS, load_model
 from train_vocab import OUTPUTS, load_map, prepare_vocab
+import qwen_runtime
+from pilot_step import update, keep_activations
 
 GIB = 2**30
 FOLDER = RUN / "train"
@@ -38,15 +43,25 @@ class Settings:
     warmup: float = 0.05
     grad_clip: float = 1.0
     max_new_tokens: int = 128
+    kernel_profile: str = "reference"
+    preload: bool = False
+    gpu_lookup: bool = False
+    resident_blocks: int = 0
+    mtp_mode: str = "off"
 
 
 def fingerprint(settings, cache_id, vocab_dir):
     paths = [ROOT / f for f in ("train_pilot.py", "train_data.py", "train_model.py", "train_vocab.py",
-                                 "requirements-v2.txt", "epochs.py")]
-    paths.extend([SELECTION / "classifier.json", SELECTION / "sentences_val.jsonl",
+                                 "requirements-v2.txt", "epochs.py", "qwen_runtime.py",
+                                 "pilot_preload.py", "pilot_step.py", "qwen_mtp.py", "requirements-fastpath.txt",
+                                 "control.py", "train_launch.py")]
+    paths.extend([SELECTION / "classifier.json", SELECTION / "sentences_val.jsonl", ROOT / "validation_cache.py",
                   vocab_dir / "manifest.json", DEST.parent / "verified.json"])
     spec = {"revision": REV, "features": cache_id, "settings": asdict(settings),
-            "model": MODEL_SETTINGS, "files": {p.name: digest(p) for p in paths}}
+            "model": {**MODEL_SETTINGS, "embedding": "cuda-bf16" if settings.gpu_lookup else "cpu-bf16"},
+            "files": {p.name: digest(p) for p in paths}}
+    job = vc.read_plan()
+    spec["validation_features"] = job["spec"]["signature"] if job else "direct"
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest(), spec
 
 
@@ -96,11 +111,6 @@ class Resources:
         nv.nvmlInit()
         self.nv = nv
         self.handle = nv.nvmlDeviceGetHandleByIndex(0)
-        free, total = torch.cuda.mem_get_info()
-        cap = min(13 * GIB, free - 2.5 * GIB)
-        if cap < 10 * GIB or self.available() < 25:
-            raise MemoryError("Insufficient room for the pilot and desktop reserves")
-        torch.cuda.set_per_process_memory_fraction(cap / total)
         psutil.cpu_percent()
 
     def available(self):
@@ -109,12 +119,17 @@ class Resources:
     def free(self):
         return torch.cuda.mem_get_info()[0] / GIB
 
+    def batch_free(self):
+        """Estimate headroom for microbatch sizing without reserving device memory."""
+        reusable = max(0, torch.cuda.memory_reserved()-torch.cuda.memory_allocated()) / GIB
+        return self.free() + reusable
+
     def check(self):
-        if self.available() < 21 or self.free() < 2.35:
-            raise MemoryError("Protecting 20 GiB RAM and 2.2 GiB VRAM reserves")
+        """Compatibility hook. Allocation failures propagate to memory_exit."""
 
     def depth(self):
-        return 1 if self.available() < 23 else 4 if self.available() < 26 else 40
+        # The raw CPU queue may shrink under pressure. GPU staging stays one batch ahead.
+        return max(1, int(self.available() * GIB) // (16 * 49 * 4096 * 2))
 
     def sample(self):
         mem = psutil.virtual_memory()
@@ -125,8 +140,19 @@ class Resources:
                     peak_vram_gib=torch.cuda.max_memory_reserved()/GIB)
 
 
-def validation_features(rows, resources):
-    """Use held-out sources on E, keep only the pilot features in RAM, then unload vision."""
+def validation_features(rows, resources, cache):
+    """Use the verified validation cache when configured. Never substitute test data."""
+    if any(row.split != "val" or row.task != "sentences" for row in rows):
+        raise ValueError("Expected held-out validation sentences")
+    if vc.read_plan():
+        root = vc.validated_folder(cache)
+        print(f"Reading frozen validation features from {root}", flush=True)
+        clips = []
+        for row in rows:
+            resources.check()
+            clips.append(read_validation_clip(root, row))
+        return clips
+    # Workstations without a validation cache can still run from the source clips.
     import vision_features as vf
     from cache_attention import batch_spatial_attention
     visual = vf.load_vision()
@@ -136,8 +162,6 @@ def validation_features(rows, resources):
     with torch.inference_mode():
         for row in rows:
             resources.check()
-            if row.split != "val" or row.task != "sentences":
-                raise ValueError("Expected held-out sentence")
             decoded = vf.decode((row.task, row.record))
             features, grids = vf.encode(visual, processor, [decoded], gpu_processor=True)
             clips.append(checked_clip(row, features, grids[0], decoded[1], decoded[2]))
@@ -150,6 +174,27 @@ def validation_features(rows, resources):
 def transfer(batch):
     return {k: v.cuda() if torch.is_tensor(v) else [x.cuda() for x in v] if k == "features" else v
             for k, v in batch.items()}
+
+
+def validation_targets(batch, generated_inputs):
+    """The same clip is scored after generation. Only the frozen video is shared."""
+    if (batch["grids"] != generated_inputs["grids"]
+            or len(batch["features"]) != len(generated_inputs["features"])):
+        raise ValueError("Validation video grids differ")
+    labeled = transfer({k: v for k, v in batch.items() if k != "features"})
+    labeled["features"] = generated_inputs["features"]
+    return labeled
+
+
+def timed_windows(stream, size):
+    """Measure only time spent collecting an ordered CPU window on the caller."""
+    windows = itertools.batched(stream, size)
+    while True:
+        start = time.perf_counter()
+        window = next(windows, None)
+        if window is None:
+            return
+        yield window, time.perf_counter() - start
 
 
 def translation_scores(pairs):
@@ -174,6 +219,10 @@ class Meter:
         self.done = self.tokens = self.weighted = 0
         self.log()
 
+    def snapshot(self):
+        return dict(done=self.done, total=self.total, tokens=self.tokens,
+                    weighted=self.weighted, elapsed=time.monotonic()-self.start)
+
     def log(self, n=0, tokens=0, loss=0., **quality):
         self.done += n
         self.tokens += tokens
@@ -191,15 +240,24 @@ class Meter:
 
 
 class Pilot:
-    def __init__(self, settings, resources, cache, spec, tokenizer, train, validation, attempt):
+    def __init__(self, settings, resources, cache, spec, tokenizer, train, validation, attempt, *,
+                 low_memory=False, folder=FOLDER, total_steps=None):
         self.cfg, self.resources, self.cache, self.spec = settings, resources, cache, spec
         self.prompt = Prompt(tokenizer)
         self.train_rows, self.val_clips, self.attempt = train, validation, attempt
-        self.telemetry = Telemetry(FOLDER)
+        self.telemetry = Telemetry(folder)
+        self.telemetry.context = {"stage": "Pilot", "epochs": 1}
         self.model = load_model(load_map(), guard=resources.check)
+        self.kernel_calls = qwen_runtime.configure_decoder(settings.kernel_profile)
+        self.low_memory = low_memory
+        if settings.gpu_lookup and not low_memory:
+            qwen_runtime.use_gpu_lookup(self.model, resources)
+        keep = 0 if low_memory else settings.resident_blocks
+        keep_activations(self.model, keep)
+        print(f"Resident blocks {keep} | Memory recovery {low_memory}", flush=True)
         self.params = [p for p in self.model.parameters() if p.requires_grad]
         self.optim = torch.optim.AdamW(self.params, lr=settings.lr)
-        steps = math.ceil(len(train) / settings.effective_batch)
+        steps = total_steps or math.ceil(len(train) / settings.effective_batch)
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
             self.optim, lambda i: learning_rate_factor(i, steps, settings.warmup))
         self.step = self.stale = 0
@@ -210,6 +268,9 @@ class Pilot:
         if path is None:
             return
         state = torch.load(path, map_location="cpu", weights_only=True)
+        self._restore_state(state)
+
+    def _restore_state(self, state):
         if state["spec"] != self.spec:
             raise ValueError("Mismatched checkpoint configuration")
         self.model.restore_trainable(state["modules"])
@@ -221,89 +282,158 @@ class Pilot:
         torch.set_rng_state(state["cpu"])
         torch.cuda.set_rng_state(state["cuda"])
 
-    def save(self, stream):
+    def _training_state(self):
         self.resources.check()
-        torch.save(dict(spec=self.spec, interface=interface_files(self.spec), modules=self.model.trainable_state(),
-                        optimizer=self.optim.state_dict(), scheduler=self.scheduler.state_dict(),
-                        step=self.step, stale=self.stale, best=self.best, sampler=self.sampler.getstate(),
-                        random=random.getstate(), cpu=torch.get_rng_state(), cuda=torch.cuda.get_rng_state(),
-                        scaler=None), stream)  # BF16 autocast does not use a loss scaler.
+        return dict(spec=self.spec, modules=self.model.trainable_state(),
+                    optimizer=self.optim.state_dict(), scheduler=self.scheduler.state_dict(),
+                    step=self.step, stale=self.stale, best=self.best, sampler=self.sampler.getstate(),
+                    random=random.getstate(), cpu=torch.get_rng_state(), cuda=torch.cuda.get_rng_state(),
+                    scaler=None)  # BF16 autocast does not use a loss scaler.
+
+    def save(self, stream):
+        torch.save(dict(**self._training_state(), interface=interface_files(self.spec),
+                        predictions=getattr(self, "predictions", []),
+                        grounding_controls=getattr(self, "grounding_controls", [])), stream)
 
     def train(self, epoch):
         self.model.train()
         rows = list(self.train_rows)
         self.sampler.shuffle(rows)
         meter = Meter(self, "training", epoch, len(rows))
-        stream = prefetch(rows, lambda row: read_clip(self.cache, row), self.cfg.readers, self.resources.depth)
-        for window in itertools.batched(stream, self.cfg.effective_batch):
-            self.optim.zero_grad(set_to_none=True)
-            n_tokens = 0
-            weighted = 0.
-            for clips in microbatches(window, self.cfg.max_microbatch, self.resources.free, first=self.step == 0):
-                self.resources.check()
-                batch = self.prompt.batch(clips)
-                count = (batch["labels"] != -100).sum().item()
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    loss = self.model(**transfer(batch))
-                if not torch.isfinite(loss):
-                    raise FloatingPointError("Invalid training loss")
-                (loss * count).backward()
-                weighted += loss.item() * count
-                n_tokens += count
-                del loss
-                self.resources.check()
-            for param in self.params:
-                if param.grad is None:
-                    raise RuntimeError("Disconnected trainable parameter")
-                param.grad.div_(n_tokens)
-            torch.nn.utils.clip_grad_norm_(self.params, self.cfg.grad_clip, error_if_nonfinite=True)
-            self.optim.step()
-            self.scheduler.step()
+        stream = prefetch(rows[meter.done:], lambda row: read_clip(self.cache, row),
+                          self.cfg.readers, self.resources.depth)
+        upload = torch.cuda.Stream() if self.cfg.preload and not self.low_memory else None
+        maximum = 1 if self.low_memory else self.cfg.max_microbatch
+        alignment = getattr(self, "alignment", None)
+        for window, wait_s in timed_windows(stream, self.cfg.effective_batch):
+            started = time.perf_counter()
+
+            def apply_window():
+                if alignment is not None:
+                    alignment.prepare(window)
+                groups = microbatches(window, maximum, self.resources.batch_free, first=self.step == 0)
+                return update(self.model, self.optim, self.scheduler, groups, self.prompt,
+                              self.resources, upload, self.cfg.grad_clip, alignment=alignment,
+                              defer_record=False)
+
+            loss, n_tokens, _ = apply_window()
             self.step += 1
-            meter.log(len(window), n_tokens, weighted / n_tokens)
+            self.telemetry.loader_wait(epoch, self.attempt, self.step, len(window),
+                                       wait_s, time.perf_counter() - started)
+            meter.log(len(window), n_tokens, loss)
         self.optim.zero_grad(set_to_none=True)
+        self.train_stats = dict(train_loss=meter.weighted / meter.tokens, train_clips=meter.done,
+                                train_tokens=meter.tokens, train_seconds=time.monotonic()-meter.start)
+        if alignment is not None:
+            self.train_stats["alignment"] = alignment.summary(meter.tokens)
 
     @torch.inference_mode()
     def validate(self, epoch):
         self.model.eval()
         meter = Meter(self, "validation", epoch, len(self.val_clips))
         pairs = defaultdict(list)
+        self.predictions = []
+        panel = None
+        if "grounding" in self.spec:
+            from grounding_panel import ValidationPanel
+            panel = ValidationPanel(self.val_clips)
+        quality = {}
         truncated = 0
-        for clip in self.val_clips:
+        draft = None
+        stats = dict(accepted=0, proposed=0)
+        if self.cfg.mtp_mode != "off":
+            import qwen_mtp
+            torch.cuda.empty_cache()
+            draft = qwen_mtp.load_draft(self.model, self.resources)
+        def evaluate(clip):
             self.resources.check()
             # Never send reference tokens or their positions to generation.
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                pred = self.model.generate(**transfer(self.prompt.batch([clip], with_target=False)),
-                                           eos_token_id=self.prompt.stops, max_new_tokens=self.cfg.max_new_tokens)
+                args = dict(**transfer(self.prompt.batch([clip], with_target=False)),
+                            eos_token_id=self.prompt.stops, max_new_tokens=self.cfg.max_new_tokens,
+                            guard=self.resources.check)
+                if draft is None:
+                    pred = self.model.generate(**args)
+                else:
+                    pred = qwen_mtp.generate(self.model, draft, **args, stats=stats,
+                                             serial=self.cfg.mtp_mode == "serial")
+                self.resources.check()
                 batch = self.prompt.batch([clip])
-                loss = self.model(**transfer(batch)).item()
+                labeled = validation_targets(batch, args)
+                loss = self.model(**labeled).item()
             if not math.isfinite(loss):
                 raise FloatingPointError("Invalid validation loss")
             text = self.prompt.tok.decode(pred, skip_special_tokens=True)
+            if panel is not None:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    panel.observe(clip, self.model, args, labeled, pred, text, loss, self.prompt.tok)
+            return pred, text, loss, (batch["labels"] != -100).sum().item()
+
+        clips = self.val_clips
+        if meter.done:
+            clips = (clips.from_index(meter.done) if hasattr(clips, "from_index")
+                     else itertools.islice(clips, meter.done, None))
+        for clip in clips:
+            pred, text, loss, count = evaluate(clip)
             pairs[clip.row.source].append((text, clip.row.target))
+            self.predictions.append(dict(index=clip.row.index, domain=clip.row.source,
+                                         text=text, tokens=len(pred), loss=loss))
             truncated += int(len(pred) == self.cfg.max_new_tokens)
             final = meter.done + 1 == meter.total
-            scores = translation_scores(pairs) if final else {}
-            meter.log(1, (batch["labels"] != -100).sum().item(), loss,
-                      **{k: scores[k] for k in ("chrf", "bleu") if final})
-        scores.update(val_loss=meter.weighted / meter.tokens, hit_generation_limit=truncated)
+            if final or (len(pairs) == 2 and (meter.done+1) % (4 if meter.total <= 32 else 64) == 0):
+                scores = translation_scores(pairs)
+                quality = dict(chrf=scores["chrf"], bleu=scores["bleu"],
+                               how2sign=scores["domains"]["how2sign"]["chrf"],
+                               openasl=scores["domains"]["openasl"]["chrf"], scored=meter.done+1)
+            meter.log(1, count, loss, **quality)
+        scores.update(val_loss=meter.weighted / meter.tokens, hit_generation_limit=truncated,
+                      val_seconds=time.monotonic()-meter.start, step=self.step, **self.train_stats)
+        if draft is not None:
+            scores["mtp"] = dict(mode=self.cfg.mtp_mode, **stats)
+        if panel is not None:
+            scores["grounding_panel"] = panel.summary()
+            self.grounding_controls = panel.rows
         self.stale = 0 if scores["chrf"] > self.best else self.stale + 1
         self.best = max(self.best, scores["chrf"])
+        scores.update(best=self.best, stale=self.stale)
         return scores
 
 
+@contextmanager
+def memory_exit(journal):
+    """Share I/O across epochs, draining workers before reporting memory failures."""
+    try:
+        with training_io():
+            yield
+    except (MemoryError, RuntimeError) as error:
+        # The Windows CPU allocator can raise RuntimeError rather than MemoryError.
+        if not isinstance(error, (MemoryError, torch.OutOfMemoryError)):
+            message = str(error).lower()
+            if not (("defaultcpuallocator" in message and "allocate" in message)
+                    or "cuda out of memory" in message):
+                raise
+        journal.record("memory_pressure", f"{type(error).__name__} | {error}")
+        raise SystemExit(MEMORY_EXIT) from error
+
+
 def worker():
-    if not os.environ.get("S2S_PARENT"):
-        raise RuntimeError("Launch through the pilot supervisor")
-    # vision_features installs the parent guard on import.
+    profile = qwen_runtime.pilot_profile()
+    qwen_runtime.activate(profile)
     import vision_features as vf
     from transformers import AutoTokenizer
     from train_launch import completed_cache
 
-    cfg = Settings()
+    fast = "0" if profile == "reference" else "1"
+    cfg = Settings(kernel_profile=profile, preload=os.getenv("S2S_PRELOAD", fast) == "1",
+                   gpu_lookup=os.getenv("S2S_GPU_LOOKUP", fast) == "1",
+                   resident_blocks=8 if profile == "fused" else 0, mtp_mode=os.getenv("S2S_MTP", "off"))
+    if cfg.mtp_mode not in ("off", "serial", "pair"):
+        raise ValueError("Use S2S_MTP=off, serial or pair")
+    low_memory = os.getenv("S2S_RECOVER_LOW_MEMORY") == "1"
+    print(f"Qwen profile {profile} | CUDA preload {cfg.preload} | GPU lookup {cfg.gpu_lookup}", flush=True)
     cache_id = vf.signature()
     cache = FEATURES / cache_id
-    completed_cache(cache)
+    completed_cache(cache, locked=True)
     vocab_dir = prepare_vocab()
     signature, spec = fingerprint(cfg, cache_id, vocab_dir)
     store = EpochStore(FOLDER, signature)
@@ -312,8 +442,9 @@ def worker():
             print("Pilot already committed. No further epochs.")
             return
         train, val = pilot(cfg.seed)
-        attempt = store.db.execute("SELECT COUNT(*) FROM log WHERE event='epoch_started'").fetchone()[0] + 1
-        with store.epoch() as (epoch, previous, commit):
+        attempt = store.db.execute("SELECT COUNT(*) FROM log WHERE event='epoch_started'").fetchone()[0]
+        attempt += 1
+        with memory_exit(store.journal), store.epoch() as (epoch, previous, commit):
             if epoch != 1:
                 raise RuntimeError("Only the pilot epoch is supported")
             resources = Resources()
@@ -321,21 +452,25 @@ def worker():
             torch.manual_seed(cfg.seed)
             tokenizer = AutoTokenizer.from_pretrained(vocab_dir, local_files_only=True)
             print("Preparing validation clips in RAM", flush=True)
-            clips = validation_features(val, resources)
+            clips = validation_features(val, resources, cache)
             print("Loading compact Qwen decoder and adapters", flush=True)
-            run = Pilot(cfg, resources, cache, spec, tokenizer, train, clips, attempt)
+            run = Pilot(cfg, resources, cache, spec, tokenizer, train, clips, attempt, low_memory=low_memory)
+            from benchmark_qwen import trainable_hash
+            initial = trainable_hash(run.model)
+            print("Initial trainable weights", initial, flush=True)
+            tiny = RUN / "preflight/tiny_fit.json"
+            if tiny.is_file():
+                check = json.loads(tiny.read_bytes())
+                if not (check["passed"] and check["cache"] == cache_id and check["initial"] == initial):
+                    raise RuntimeError("Pilot initialization differs from the verified tiny fit")
             run.restore(previous)
             run.train(epoch)
             scores = run.validate(epoch)
+            scores["initial"] = initial
             commit(run.save, scores)
             _, path, _ = store.latest()
             run.telemetry.checkpoint(epoch, path, scores["chrf"])
+            run.telemetry.summary(epoch, scores)
             print(json.dumps(scores), flush=True)
-    except (MemoryError, torch.cuda.OutOfMemoryError) as error:
-        store.journal.record("memory_pressure", str(error))
-        store.journal.send("pause")
-        # The supervisor terminates this worker and releases the CUDA context.
-        while True:
-            time.sleep(1)
     finally:
         store.db.close()

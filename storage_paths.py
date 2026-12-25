@@ -10,11 +10,20 @@ DATA = Path(os.environ.get("S2S_DATA") or PROJECT / "dataset")
 PREPARED = DATA / "V2.0"
 SELECTION = PREPARED / "selection"
 FEATURES = Path(os.environ.get("S2S_FEATURE_CACHE") or "G:/sign2speech/dataset/V2.0")
+VALIDATION_FEATURES = PREPARED / "features" / "validation"
+TEST_FEATURES = PREPARED / "features" / "test"
+_write_root = None
+
+
+def set_cache_destination(directory):
+    """Select the volume monitored by all writer threads in this worker process."""
+    global _write_root
+    _write_root = Path(directory)
 
 
 def cache_free():
     # The cache directory might not exist until the first authorized run.
-    target = FEATURES
+    target = _write_root or FEATURES
     while not target.exists() and target != target.parent:
         target = target.parent
     return shutil.disk_usage(target).free

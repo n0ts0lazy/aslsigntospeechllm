@@ -1,17 +1,74 @@
 # Sign2Speech V2 architecture decision
 
-15 December 2026 · Pilot implemented and CPU-tested · GPU checks pending · Original checkpoint preserved
+21 December 2026 · V2 Base selection after the current run · QLoRA on all 96 feed-forward projections
 
 [Training strategy](V2_TRAINING_STRATEGY.md) · [Vocabulary audit](VOCABULARY.md) · [Memory planner](V2_VRAM_PLANNER.html) · [Roadmap](V2_ROADMAP.md)
 
+## V2 Base and subsequent models
+
+**Sign2Speech V2 Base** will be the checkpoint with the highest validated, equal-domain chrF across the current run when its 18-epoch curriculum concludes. An earlier epoch can win. The [selection and recovery procedure](V2_TRAINING_STRATEGY.md#selecting-v2-base) covers the end of the run and any earlier completion under the existing phase rules. The selected model becomes a fixed reference for all later experiments. The original Qwen3.5-9B-Base remains the upstream weight source.
+
+V2 Base consists of the pinned Qwen revision, compact tokenizer and row maps, matching processor and classifier, both learned visual residuals and every trained decoder adapter. The local training bundle depends on the frozen upstream weights. Keep the unmerged representation for continued training and derive deployment exports separately.
+
+### Layer map
+
+The [current model](train_model.py) trains 16,872,576 parameters. Its spatial and temporal residuals account for 15,758,464. Rank-8 LoRA on the query and value projections of eight full-attention blocks accounts for the remaining 1,114,112. Decoder indices below are **zero-based**. Inspect the pinned configuration and tensor names before enabling any new target.
+
+**What the optimizer updates.** The local checkpoint headers give the following counts. For one bias-free projection, rank-8 LoRA learns `8 × (input width + output width)` parameters. The underlying matrix stays frozen. A low-rank update can change its effective output without independently training every weight.
+
+| Decoder projections | Blocks | Matrices | Frozen weights | Trainable adapter parameters now |
+|---|---:|---:|---:|---:|
+| BF16 queries, 4,096 → 8,192 | 8 | 8 | 268,435,456 | 786,432 |
+| BF16 values, 4,096 → 1,024 | 8 | 8 | 33,554,432 | 327,680 |
+| NF4 feed-forward gate, up and down, 4,096 ↔ 12,288 | 32 | 96 | 4,831,838,208 | 0 |
+
+The queries and values share the same eight blocks. Only those 16 projections have LoRA in the current run. The [next stage](V2_TRAINING_STRATEGY.md#layer-by-layer-fine-tuning) trains **all 96 feed-forward adapters together**. Each projection gets independent rank-8 A and B matrices with alpha 16 and dropout 0.05. Each pair adds 131,072 parameters. Each projection family adds 4,194,304 across 32 blocks.
+
+**Post-Base optimizer scope is 12,582,912 parameters.** The 16,872,576 learned parent parameters stay frozen and active, bringing the total learned state to 29,455,488 parameters. The 4,831,838,208 feed-forward weights remain packed in double-quantized NF4 with BF16 compute. The resulting decoder has adapters on 112 projections across 32 blocks.
+
+| Component in execution order | V2 Base | First post-Base stage |
+|---|---|---|
+| Native vision tower and merger | Frozen, producing the cached BF16 grid | Reuse the signed 32-frame grids |
+| Spatial then temporal residual | Both learned jointly | Freeze both at the selected checkpoint |
+| Full-attention blocks 3, 7, 11, 15, 19, 23, 27, 31 | Existing `q_proj` and `v_proj` adapters | Freeze learned deltas and disable their dropout |
+| Other 24 decoder blocks | Frozen linear attention | Keep recurrent attention unchanged |
+| Feed-forward layers in blocks 0–31 | Frozen double-quantized NF4 weights | Train `gate_proj`, `up_proj` and `down_proj` adapters in every block |
+| Input and output tables, MTP | Frozen compact tables, optional draft layer | Preserve row order, special tokens and draft compatibility |
+
+**Cache boundary.** The stored grid sits after the native vision merger and before both ASL residuals. The [staged plan](V2_TRAINING_STRATEGY.md#layer-by-layer-fine-tuning) can reuse it through the decoder experiments. Gradients for a changed vision block or merger require source video or compatible inputs captured upstream of that block. Use a separate feature signature and revalidate the new path. Preserve the original cache for comparison and rollback.
+
+**Inheritance.** The isolated [adapter implementation](qlora_layers.py) checks the 96 packed tensor shapes and all inherited attention targets. It restores the parent before freezing it, initializes new B matrices at zero, and saves the frozen parent modules alongside the 192 new trainable tensors. Confirm initial output parity and reload parity on hardware before promotion. For export apply accepted Q/V and MLP deltas once to the matching high-precision weights, retain both ASL residuals, then quantify the effect of Q4_K_M or IQ3_M. Recheck the complete runtime footprint.
+
+**Efficiency.** The candidate training path keeps BF16 activations, independent dropout masks and FP32 optimizer leaves. It expresses expansion, scaling and residual addition with `addmm`. Evaluation can pack the gate and up input projections together and cache the BF16 adapter weights for that pass. The [cost model](QLORA96.md) distinguishes operation counts, measured parent timings and unverified speed estimates.
+
+Measure transcription and conversational response independently. Compare responses to a signed question with responses to its verified English transcript under the same history. Add response-specific instruction tuning only if that comparison identifies a gap. Retain the [inference memory target](#inference-memory) for every candidate.
+
 ## Decision
+
+The active run uses 147,456 rows, including 243 reserved rows, down from 248,320. Epoch 6 telemetry recorded a whole-device peak of 15.37 GiB during training and 15.61 GiB during validation. The PyTorch allocator's peak reservation was 13.60 GiB. The trainer retains optimizer state during validation and reads cached video features. A live inference engine has different costs, including video encoding and conversation state.
+
+Keep the general ASL transcription and response goals together when assessing vocabulary coverage. The two 4,096-wide BF16 tables now take 2.25 GiB combined. Another cut to 131,072 rows saves 256 MiB in BF16, an estimated 88.5 MiB in Q4_K_M or 80 MiB in IQ3_M. Keep 147,456 until measurements on a deployed build justify a change. Test names, fingerspelling, everyday questions and multi-turn answers before promoting a smaller vocabulary. If training memory becomes tight, the existing CPU embedding path can move the 1.125 GiB input table off the GPU without changing token IDs. It can cost throughput.
 
 Use [Qwen3.5-9B-Base](https://huggingface.co/Qwen/Qwen3.5-9B-Base/tree/68c46c4b3498877f3ef123c856ecfde50c39f404) with a **147,456-row English-focused vocabulary** as the first candidate. Keep the original checkpoint and tokenizer as reference. Compare 131,072 rows only if memory requires it. Prefer Q4_K_M, then IQ3_M from the same adapted model. Keep the existing Q8 vision budget. No new per-layer precision scheme, layer deletion, attention pruning or embedding tying.
 
 - **Video** — accept multiple simultaneous videos and variable batches. Decode and preprocess concurrently. Preserve timestamps, aspect ratio, both hands, face and upper body. Batch compatible lengths with masks. Measure GPU batching against separate streams for latency and throughput. Keep each video's positions and session state isolated unless explicitly grouped in one conversation.
-- **Joint architecture from step one** — use Qwen's native visual tower and merger. Add a residual spatial fusion block on the merged patch grid and a residual temporal block over ordered per-frame-group features. Use bottlenecks with near-identity initialization and a combined initial budget of 16M parameters (32 MB FP16). Preserve native token count, order, visual delimiters, positions and the 4,096-wide decoder input. No duplicate tower or classifier. Train both blocks with decoder adapters from the first update. The 16M size is a proposal. Measure activation cost independently. Package both blocks with a compatible runtime since stock GGUF alone will not execute them.
+- **Joint architecture from step one** — the current run trains the spatial and temporal residuals together with decoder LoRA from the first update. Preserve native token count, order, visual delimiters, positions and the 4,096-wide decoder input. Measure activation cost independently. Package both residuals with a compatible runtime since stock GGUF alone cannot execute them.
 - **Conversation** — preserve reasoning, generation controls, tool and chat markers, multi-turn history, sampling and stop semantics. Use the native template with remapped IDs. Store per-session message history and visual references, support explicit reset and never discard prior turns silently. Keep optional generation components available and profile their extra memory when enabled. Preserving controls does not establish reasoning or chat quality for a Base checkpoint.
 - **Context** — native [262,144-token limit](https://huggingface.co/Qwen/Qwen3.5-9B-Base/blob/main/config.json) by default, configurable at inference with 131,072 as an optional half-length setting. No fixed short cap. Budget the actual prompt, full history, processed video, reasoning and output together. Allocate on demand where supported. Preserve all requested history up to the configured limit. Report overflow explicitly. Testing short clips does not reduce the configured maximum.
+
+### Custom inference engine and comparison runtime
+
+The custom Sign2Speech inference engine is planned and has not been implemented. The current PyTorch and Transformers evaluation loop measures only the pilot decoder with cached features. Once the adapted model is ready, build and validate the engine against a bundle containing both ASL blocks, merged LoRA weights, the compact tokenizer and the matching processor.
+
+Consider llama.cpp as a future comparison baseline. Pin the build and quantization and compare the same inputs, session state and generation limits. Report end-to-end video latency separately from decoder-only latency. If the comparison runtime cannot run the ASL blocks, use the same post-block embeddings where supported or label it as a base-model comparison. Verify translation quality, first-token latency, generation speed and peak memory. Compare MTP off and on separately, where supported.
+
+### Multi-token prediction
+
+The pinned checkpoint includes one MTP draft layer with 15 BF16 tensors, 243,290,624 parameters and 464.04 MiB of weights. The configuration sets `mtp_use_dedicated_embeddings` to false. Keep the original draft tensors available with the original checkpoint. Vocabulary pruning does not require deleting this layer.
+
+The [PyTorch draft path](qwen_mtp.py) loads the frozen MTP layer on demand and reuses the compact input table, output head and reserved-row suppression. It pairs each decoder hidden state with the following embedding, following the [Qwen3.5 MTP projection](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3_5_mtp.py). The target decoder verifies speculative tokens. A rejection rolls back attention, convolution and recurrent state. The ASL loss still uses the next token at each supervised position.
+
+[GPU comparisons](V2_TRAINING_STRATEGY.md#full-update-and-generation-checks) found faster paired verification but different results on five of 32 validation prompts. Serial verification agreed on all prompts and was slower. Keep ordinary greedy validation by default. Both MTP modes are available for controlled experiments. The local llama.cpp build 10603 advertises [draft-mtp](https://github.com/ggml-org/llama.cpp/blob/master/docs/speculative.md). Compact export and custom-engine support still require independent verification.
 
 ## Inference memory
 
@@ -31,7 +88,7 @@ Estimate individual requests using the planner. Check cold load, simultaneous vi
 
 ## Local constraints and inputs
 
-The workstation has a 16 GiB RTX 4070 Ti SUPER, a Ryzen 9 7900X, 24 logical processors and approximately 63 GiB usable system memory. Read shared inputs from `E:\Sign2Speech\dataset` and the feature cache from `G:\sign2speech\dataset\V2.0`. Keep 2.2 GiB VRAM and 20 GiB RAM available. The [capacity probes](CAPACITY.md) used synthetic inputs. Measure peak memory on real examples before scaling.
+The workstation has a 16 GiB RTX 4070 Ti SUPER, a Ryzen 9 7900X, 24 logical processors and approximately 63 GiB usable system memory. Read shared inputs from `E:\Sign2Speech\dataset` and the training cache from `G:\sign2speech\dataset\V2.0`. Validation and test use separate frozen feature caches under `E:\Sign2Speech\dataset\V2.0\features`. Training uses adaptive batches with no fixed reserve and keeps real out-of-memory recovery. For other jobs keep 2.2 GiB VRAM and 20 GiB RAM available. The [capacity probes](CAPACITY.md) used synthetic inputs. Measure peak memory on real examples before scaling.
 
 The [verified selection](SELECTION.md) contains 31,046 How2Sign and 69,693 OpenASL training sentences. The median clip lengths are 126 and 207 frames respectively, and the 95th percentiles are 426 and 586. Use timestamps and an explicit duration policy. A 16-frame prefix would miss much of many sentences. OpenASL's saved clips play at 25 fps but the intermediate frame count can reflect another source rate. Use frame order and original time spans when comparing domains. Audit alignment before claiming real-time timing. Source-disjoint validation contains 1,739 How2Sign and 223 OpenASL sentences. Report them separately. Keep the 3,286 test rows sealed for final evaluation. The [training strategy](V2_TRAINING_STRATEGY.md) uses isolated signs and alphabet stills as auxiliary tasks with separate prompts. The word classifier and alphabet IDs are never used as language-model token IDs.
 

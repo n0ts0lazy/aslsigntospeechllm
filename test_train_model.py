@@ -1,5 +1,6 @@
 """Small synthetic CPU inference checks. No dataset or checkpoint access."""
 import unittest
+from unittest.mock import Mock
 
 import torch
 from torch import nn
@@ -53,8 +54,34 @@ class Checks(unittest.TestCase):
         out = self.model.decoder(inputs_embeds=self.model.embed(*self.args),
                                  attention_mask=self.args[1], position_ids=self.pos, use_cache=False)
         logits = self.model.head(out.last_hidden_state)
+        selected, targets = self.model.target_logits(*self.args, labels)
+        mask = labels[:, 1:] != -100
+        torch.testing.assert_close(selected, logits[:, :-1][mask])
+        torch.testing.assert_close(targets, labels[:, 1:][mask])
         expected = F.cross_entropy(logits[:, :-1].reshape(-1, 24), labels[:, 1:].reshape(-1))
         torch.testing.assert_close(result, expected)
+
+    def test_history_dropout_changes_only_eligible_training_inputs(self):
+        labels = torch.full_like(self.ids, -100)
+        labels[0, 4:6], labels[1, 5:] = self.ids[0, 4:6], self.ids[1, 5:]
+        rates = torch.tensor([1., 0.])
+        reference = self.model(*self.args, labels)
+        torch.testing.assert_close(self.model(*self.args, labels, history_dropout=rates),
+                                   reference, rtol=0, atol=0)
+        before = self.model.embed(*self.args).detach()
+        seen = []
+        def inspect(module, args, kwargs):
+            seen.append(kwargs["inputs_embeds"].detach())
+        handle = self.model.decoder.register_forward_pre_hook(inspect, with_kwargs=True)
+        try:
+            self.model.train()
+            _, targets = self.model.target_logits(*self.args, labels, history_dropout=rates)
+        finally:
+            handle.remove()
+        expected = before.clone()
+        expected[0, 4] = 0
+        torch.testing.assert_close(seen[0], expected, rtol=0, atol=0)
+        torch.testing.assert_close(targets, labels[labels != -100])
 
     def test_decode(self):
         prompt = (self.ids[:1, :4], self.args[1][:1, :4], self.pos[:, :1, :4],
@@ -70,6 +97,18 @@ class Checks(unittest.TestCase):
             pos = torch.cat([pos, pos[..., -1:] + 1], -1)
         self.assertEqual(len(generated), 3)
         self.assertEqual(self.model.generate(*prompt, [generated[0], 23]), [])
+
+    @torch.no_grad()
+    def test_decode_guards(self):
+        prompt = (self.ids[:1, :4], self.ids[:1, :4].ne(0), self.pos[:, :1, :4],
+                  self.x[:1], self.args[-1][:1])
+        guard = Mock(side_effect=[None, MemoryError("reserve")])
+        with self.assertRaisesRegex(MemoryError, "reserve"):
+            self.model.generate(*prompt, [22, 23], max_new_tokens=3, guard=guard)
+        self.assertEqual(guard.call_count, 2)
+        self.model.head.weight[0].fill_(float("nan"))
+        with self.assertRaisesRegex(FloatingPointError, "generation logits"):
+            self.model.generate(*prompt, [22, 23], max_new_tokens=1)
 
     @torch.no_grad()
     def test_recovery(self):

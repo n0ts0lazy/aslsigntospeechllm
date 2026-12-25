@@ -17,7 +17,7 @@ def test():
         subprocess.run(['ffmpeg','-nostdin','-loglevel','error','-f','lavfi','-i','testsrc2=size=1280x720:rate=30000/1001','-t','4','-c:v','libx264','-threads','3',str(p)],check=True)
         for i,(a,b,box) in enumerate([(.14,2.932,[-.12,-.16,.72,1.09]),(0,.61,[.25,.21,.67,.70]),(2,3.98,[.3,.21,1.03,1.15])]):
             r=dict(id=str(i),vid='sample',span=[a,b],box_xyxy=box)
-            previous=None
+            previous=previous_box=None
             for module in [clips,fast_clips]:
                 t=time.perf_counter()
                 path,meta=module.make_clip(p,r,folder)

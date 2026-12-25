@@ -19,6 +19,40 @@ from train_data import PROMPTS, TASKS, classifier, target_for
 from train_vocab import load_map, prepare_vocab
 
 
+def check_joint_structure():
+    """Construct the pilot shape on the meta device without allocating model weights."""
+    import torch
+    from train_model import CachedModel, LoRA
+    from train_vocab import TEXT_ROWS
+
+    cfg = json.loads((prepare_vocab() / "config.json").read_bytes())
+    text = Qwen3_5TextConfig(**cfg["text_config"])
+    text._attn_implementation = "sdpa"
+    with init_empty_weights(include_buffers=False):
+        decoder = Qwen3_5TextModel(text)
+        decoder.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        head = torch.nn.Linear(text.hidden_size, text.vocab_size, bias=False)
+        model = CachedModel(decoder, head, cfg["image_token_id"], cfg["video_token_id"], text_rows=TEXT_ROWS)
+    expected = {f"decoder.layers.{i}.self_attn.{proj}_proj"
+                for i, kind in enumerate(text.layer_types) if kind == "full_attention"
+                for proj in ("q", "v")}
+    if len(expected) != 16 or {k for k, m in model.named_modules() if isinstance(m, LoRA)} != expected:
+        raise ValueError("Unexpected LoRA placement on the pinned decoder")
+    adapters = {f"{k}.{side}.weight" for k in expected for side in ("a", "b")}
+    counts = Counter()
+    for name, param in model.named_parameters():
+        if not param.is_meta:
+            raise ValueError("Unexpected materialized weight")
+        group = "lora" if name in adapters else name.split(".")[0]
+        if param.requires_grad != (group in ("spatial", "temporal", "lora")):
+            raise ValueError(f"Incorrect freeze state for {name}")
+        if param.requires_grad:
+            counts[group] += param.numel()
+    if set(counts) != {"spatial", "temporal", "lora"}:
+        raise ValueError("Missing trainable group")
+    return dict(**counts, total=sum(counts.values()), projections=len(expected))
+
+
 def check_headers():
     config = Qwen3_5TextConfig(**json.loads((DEST / "config.json").read_bytes())["text_config"])
     with init_empty_weights(include_buffers=False):
@@ -64,4 +98,5 @@ def check_targets():
 
 
 if __name__ == "__main__":
-    print(json.dumps(dict(tensor_headers=check_headers(), matched=check_targets()), indent=2))
+    print(json.dumps(dict(tensor_headers=check_headers(), trainable=check_joint_structure(),
+                          matched=check_targets()), indent=2))

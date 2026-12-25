@@ -1,6 +1,7 @@
 """Overlap ordered CPU, NVDEC and Radeon decoding, BF16 extraction and disk writes."""
 import argparse
 import validation_cache as vc
+from storage_paths import set_cache_destination
 import csv
 import json
 import os
@@ -107,13 +108,15 @@ class Admission:
         vf.guard()
         return free
 
-def pending(directory, validation=False):
-    groups = vc.batches(vf.BLOCK) if validation else schedule(vf.rows,vf.BLOCK)
+def pending(directory, validation=False, *, test=False):
+    heldout = validation or test
+    split = 'test' if test else 'val'
+    groups = vc.batches(vf.BLOCK,test=test) if heldout else schedule(vf.rows,vf.BLOCK)
     for task,idx,items in groups:
-        if validation and any(row.get('split', 'val') != 'val' for _,row in items):
-            raise ValueError('Unexpected split in validation manifest')
-        folder = directory/task if validation else directory
-        if validation:
+        if heldout and any(row.get('split',split) != split for _,row in items):
+            raise ValueError(f'Unexpected split in {split} manifest')
+        folder = directory/task if heldout else directory
+        if heldout:
             folder.mkdir(exist_ok=True, parents=True)
         target=folder/f'{task}-{idx:06}.safetensors'
         exists=target.exists()
@@ -155,6 +158,7 @@ class Progress:
         self.counts=Counter()
         self.by_dataset=Counter()
         self.folder=folder or vf.RUN/'cache'
+        self.prefix='test-' if self.folder.parent.name=='test' else 'val-'
         self.per_task=Counter()
         self.folder.mkdir(parents=True,exist_ok=True)
         self.start=self.last=None
@@ -166,7 +170,7 @@ class Progress:
         self.start=self.last=time.monotonic()
         self.history.append((self.start,0))
         print(f'Committed {self.done:,}/{self.total:,} | CPU {MAX_WORKERS} loaders + NVDEC + Radeon | RTX BF16 x4 | {WRITE_WORKERS} writers, {WRITE_DEPTH} slots',flush=True)
-        print('Elapsed  | Dataset | Committed / total | Rate | ETA (h:m:s) | Clips by decoder | GPU | G free',flush=True)
+        print(f'Elapsed  | Dataset | Committed / total | Rate | ETA (h:m:s) | Clips by decoder | GPU | {self.directory.drive} free',flush=True)
 
     def record(self,items,batch):
         label=owner(items)
@@ -199,6 +203,8 @@ class Progress:
         status=self.folder/'progress.json'
         tmp=status.with_suffix('.tmp')
         counts={key:self.by_dataset[key] for key in ORDER}
+        if self.folder != vf.RUN/'cache':
+            counts.update({self.prefix+k:self.per_task[k] for k in vc.TASKS})
         tmp.write_text(json.dumps({**data,**details,'output':str(self.directory),'loaders':tuning,'by_dataset':counts}))
         os.replace(tmp,status)
         for file,fields in [('progress.csv',data),('decoder_progress.csv',{**data,**details}),
@@ -211,14 +217,19 @@ class Progress:
         if now-self.printed>=8 or self.done==self.total or self.fresh<=96 or label!=self.task:
             print(f"{details['elapsed']} | {label} | {self.done:,}/{self.total:,} {self.done/self.total:.2%}"
                   f" | {rate:.1f}/s | ETA {details['eta']} | CPU {details['cpu']} NV {details['nvdec']} AMD {details['radeon']}"
-                  f" | RTX {gpu}% | G {free:.0f} GiB",flush=True)
+                  f" | RTX {gpu}% | {self.directory.drive} {free:.0f} GiB",flush=True)
             self.printed=now
         self.task=label
 
 
 @vf.torch.inference_mode()
-def main(validation=False):
+def main(validation=False, *, test=False):
     print('Sign2Speech V2 | Frozen BF16 feature cache only | CPU + NVDEC + Radeon | Training disabled',flush=True)
+    heldout=validation or test
+    training=vf.OUT/vf.signature()
+    spec=vc.validation_worker_spec(training, test=test) if heldout else None
+    directory=vc.output(spec) if heldout else training
+    set_cache_destination(directory)
     gate=Admission()
     if not vf.torch.cuda.is_available(): raise RuntimeError('CUDA required')
     free=gate.check_gpu()
@@ -226,19 +237,16 @@ def main(validation=False):
     budget=free-RESERVE_GPU-GiB  # Leave additional space for video decode outside PyTorch.
     if budget<2*GiB: raise MemoryError('Waiting for more VRAM. Resume when available.')
     vf.torch.cuda.set_per_process_memory_fraction(budget/total)
-    training=vf.OUT/vf.signature()
-    spec=vc.validation_worker_spec(training) if validation else None
-    directory=vc.output(spec) if validation else training
     directory.mkdir(exist_ok=True,parents=True)
-    print(f'Input {vf.DATA} | Output {directory} | G free {vf.cache_free()/GiB:.1f} GiB',flush=True)
+    print(f'Input {vf.DATA} | Output {directory} | {directory.drive} free {vf.cache_free()/GiB:.1f} GiB',flush=True)
     print('Loading frozen vision encoder and verifying committed shards...',flush=True)
     model=vf.load_vision()
     batch_spatial_attention(model)
     processor=vf.Qwen3VLVideoProcessor.from_pretrained(vf.DEST,local_files_only=True)
     streams=StreamEncoder(model,processor) if os.getenv('S2S_STREAMS','1')=='1' else None
-    total=(sum(spec['counts'].values()) if validation else
+    total=(sum(spec['counts'].values()) if heldout else
            sum(sum(1 for _ in vf.rows(t)) for t in ('sentences','words','alphabet')))
-    progress=Progress(total,gate,directory,vc.log_folder(spec) if validation else None)
+    progress=Progress(total,gate,directory,vc.log_folder(spec) if heldout else None)
     capture=Capture()
     def low_memory():
         return vf.psutil.virtual_memory().available < RESERVE_RAM + 2*GiB
@@ -246,7 +254,7 @@ def main(validation=False):
             vf.commit, progress.record, progress.folder/'writer_pool.csv', WRITE_DEPTH,
             WRITE_WORKERS, free_bytes=vf.cache_free) as writer:
         checked=False
-        jobs=iter(pending(directory, validation))
+        jobs=iter(pending(directory, validation, test=test))
         q=deque()
         while True:
             while len(q)<3:
@@ -285,8 +293,8 @@ def main(validation=False):
             del tensors,metadata
         writer.drain()
         if progress.done!=total: raise RuntimeError('Incomplete selection')
-    if validation:
-        vc.finish(spec, {'val-'+k:v for k,v in progress.per_task.items()})
+    if heldout:
+        vc.finish(spec, {progress.prefix+k:v for k,v in progress.per_task.items()})
     print(f'Complete | {progress.done:,} BF16 examples committed | Training disabled',flush=True)
 
 
@@ -295,9 +303,12 @@ def cli(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--probe', action='store_true')
     mode.add_argument('--validation', action='store_true')
+    mode.add_argument('--test', action='store_true')
     args = parser.parse_args(argv)
     if args.probe:
         return vf.main(True)
+    if args.test:
+        return main(test=True)
     return main(validation=args.validation)
 
 

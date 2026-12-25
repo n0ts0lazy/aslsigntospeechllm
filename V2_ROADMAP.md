@@ -2,12 +2,14 @@
 
 ## Release target
 
+The end goal is general ASL input with two distinct tasks. **Transcribe** returns the signer’s meaning in English, including questions as questions. **Respond** uses the signed input and the user's conversation context to answer or ask for clarification. Preserve a way to inspect the transcription independently. Evaluate the two tasks separately with unseen signers, everyday topics, names, fingerspelling, negation, numbers and ambiguous signs. Use signed questions with reviewed answers and multi-turn examples for response training and evaluation. Translation scores alone cannot establish conversational readiness.
+
 Ship a **multimodal ASL-to-English transformer** that takes a continuous ASL video and generates English text. Publish versioned, downloadable weights on the Hugging Face Model Hub and a public Hugging Face Space that loads those weights and translates an uploaded clip. Support simultaneous pre-segmented clips, variable batching and persistent conversation history. Webcam streaming and speech output can use the same interface later.
 
 ## Current milestones
 
 1. **Reference pipeline.** The [training selection](SELECTION.md) and frozen visual extraction are complete locally. The [original baseline](V2_NOTES.md) measured isolated signs. Continuous sentence translation needs its own evaluation.
-2. **Pilot readiness.** The CPU integration tests pass. Before a pilot, verify direct versus cached logits, gradients, memory and recovery on the training workstation. Training has not started.
+2. **Joint training.** The train-only memorization and input-swap check passed. The [pilot review](review_pilot.py) checks the saved predictions and recovery state before [full training](README.md#full-training).
 3. **Parallel product development.** Follow the [engineering guide](teammate.md) for CPU inference, request scheduling, session handling, media validation, the demo and release tooling. Use synthetic inputs. Dataset work, model training, export and translation quality evaluation remain with the maintainer.
 4. **Integration.** Compare a pinned release bundle with its reference outputs through the CLI and Gradio interface. Verify the custom blocks, tokenizer, hardware budget, failure handling and session isolation.
 5. **Release.** Resolve permissions and hosting costs. Check clean installation, rollback and the signed-out user flow before publication. Keep private artifacts out of Git.

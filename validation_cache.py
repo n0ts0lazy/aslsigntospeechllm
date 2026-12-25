@@ -1,18 +1,17 @@
-"""One cache queue. The handoff waits without loading Torch or acquiring any GPU memory."""
 import hashlib
 import itertools
 import json
 import os
 from pathlib import Path
-import sys
 import time
 
-from filelock import FileLock, Timeout
-from control import Journal, RUN, supervise
-from storage_paths import FEATURES, SELECTION
+from filelock import FileLock
+from control import RUN
+from storage_paths import FEATURES, SELECTION, VALIDATION_FEATURES, TEST_FEATURES
 
 FOLDER = RUN / "cache"
 PLAN = FOLDER / "validation.json"
+TEST_PLAN = FOLDER / "test.json"
 TASKS = ("sentences", "words")
 KEYS = tuple("val-" + task for task in TASKS)
 
@@ -30,31 +29,33 @@ def write_json(path, value):
             time.sleep(.05)
 
 
-def read_plan(folder=FOLDER):
-    path = folder / PLAN.name
+def read_plan(folder=FOLDER, *, test=False):
+    path = folder / (TEST_PLAN if test else PLAN).name
     return json.loads(path.read_bytes()) if path.is_file() else None
 
 
-def validation_spec(training, selection=SELECTION):
+def validation_spec(training, selection=SELECTION, *, test=False):
     """Bind both held-out manifests to the exact frozen encoder and training cache."""
-    h = hashlib.sha256(b"s2s-bf16-val-v1\0" + training.name.encode())
+    split = "test" if test else "val"
+    h = hashlib.sha256(f"s2s-bf16-{split}-v1\0".encode() + training.name.encode())
     counts = {}
     for task in TASKS:
-        path = selection / f"{task}_val.jsonl"
+        path = selection / f"{task}_{split}.jsonl"
         data = path.read_bytes()
         h.update(task.encode() + hashlib.sha256(data).digest())
-        counts["val-" + task] = len(data.splitlines())
-        if not counts["val-" + task]:
-            raise ValueError("Empty validation manifest")
-    return dict(training=str(training), signature=h.hexdigest(), counts=counts)
+        counts[split + "-" + task] = len(data.splitlines())
+        if not counts[split + "-" + task]:
+            raise ValueError(f"Empty {split} manifest")
+    return dict(training=str(training), signature=h.hexdigest(), counts=counts,
+                destination=str(TEST_FEATURES if test else VALIDATION_FEATURES))
 
 
 def output(plan):
-    return Path(plan["training"]).parent / "validation" / plan["signature"]
+    return Path(plan["destination"]) / plan["signature"]
 
 
 def log_folder(plan, folder=FOLDER):
-    return folder / "validation" / plan["signature"]
+    return folder / ("test" if "test-words" in plan["counts"] else "validation") / plan["signature"]
 
 
 def train_snapshot(folder=FOLDER):
@@ -67,101 +68,70 @@ def verify_training(data, plan):
         raise RuntimeError("Training feature cache incomplete or changed")
 
 
-def validated_folder(training, folder=FOLDER, selection=SELECTION):
-    plan = read_plan(folder)
-    if not plan or plan["spec"] != validation_spec(training, selection):
-        raise RuntimeError("Missing or stale validation queue")
+def validated_folder(training, folder=FOLDER, selection=SELECTION, *, test=False):
+    plan = read_plan(folder, test=test)
+    if not plan or plan["spec"] != validation_spec(training, selection, test=test):
+        raise RuntimeError("Missing or stale held-out cache plan")
     spec = plan["spec"]
     marker = log_folder(spec, folder) / "complete.json"
     if not marker.exists() or json.loads(marker.read_bytes()) != spec:
-        raise RuntimeError("Validation features have not finished")
+        raise RuntimeError("Held-out features have not finished")
     root = output(spec)
     for task in TASKS:
-        n = spec["counts"]["val-" + task]
+        n = spec["counts"][("test-" if test else "val-") + task]
         if any(not (root / task / f"{task}-{i:06}.safetensors").is_file() for i in range((n+31)//32)):
-            raise RuntimeError(f"Missing {task} validation shard")
+            raise RuntimeError(f"Missing {task} held-out shard")
     return root
 
 
-def batches(block, selection=SELECTION):
+def batches(block, selection=SELECTION, *, test=False):
+    split = "test" if test else "val"
     for task in TASKS:
-        with (selection / f"{task}_val.jsonl").open("rb") as src:
-            rows = ((task, json.loads(line)) for line in src)
+        with (selection / f"{task}_{split}.jsonl").open("rb") as src:
+            # Pass only source routing fields into frozen feature extraction.
+            fields = ("dataset","id","sha256","path","member","frames","split")
+            rows = ((task, {k:r[k] for k in fields if k in r}) for r in map(json.loads, src))
             for i, items in enumerate(itertools.batched(rows, block)):
                 yield task, i, items
 
 
-def validation_worker_spec(training):
-    job = read_plan()
-    if not job or job["stage"] != "validation" or job["spec"] != validation_spec(training):
-        raise RuntimeError("Validation worker configuration mismatch")
+def validation_worker_spec(training, *, test=False):
+    job = read_plan(test=test)
+    stage = "test" if test else "validation"
+    if not job or job["stage"] != stage or job["spec"] != validation_spec(training, test=test):
+        raise RuntimeError(f"{stage} worker configuration mismatch")
     verify_training(train_snapshot(), job["spec"])
     return job["spec"]
 
 
 def finish(spec, counts):
     if dict(counts) != spec["counts"]:
-        raise RuntimeError("Validation counts do not match the selected manifests")
+        raise RuntimeError("Held-out counts do not match the selected manifests")
     write_json(log_folder(spec) / "complete.json", spec)
 
 
-def launch_validation(job, interactive):
-    if job["spec"] != validation_spec(Path(job["spec"]["training"])):
-        raise RuntimeError("Validation selection changed after queueing")
-    verify_training(train_snapshot(), job["spec"])
-    job["stage"] = "validation"
-    write_json(PLAN, job)
-    print("Starting held-out BF16 feature cache. Training disabled.", flush=True)
-    supervise(FOLDER, [sys.executable, "-B", "-u", "-X", "utf8", "feature_cache.py", "--validation"],
-              interactive=interactive)
-
-
-def wait_for_cache(interactive=False):
-    """Use both the supervisor exit event and lock release. Never advance on stop or error."""
-    lock = FileLock(FOLDER / "handoff.lock", timeout=0)
-    try:
-        lock.acquire()
-    except Timeout:
-        return  # Another listener already owns this queue.
-    try:
-        journal = Journal(FOLDER)
-        try:
-            print(f"Waiting for cache completion | PID {os.getpid()}", flush=True)
-            while True:
-                try:
-                    with FileLock(str(FOLDER) + ".lock", timeout=0):
-                        last = journal.db.execute(
-                            "SELECT event,detail FROM log WHERE event!='request' ORDER BY id DESC LIMIT 1"
-                        ).fetchone()
-                    break
-                except Timeout:
-                    time.sleep(3)
-            if last != ("complete", "0"):
-                print(f"Cache ended with {last}. Validation remains pending until resume.", flush=True)
-                return
-        finally:
-            journal.db.close()
-        job = read_plan()
-        if job and job["stage"] == "queued":
-            launch_validation(job, interactive)
-    finally:
-        lock.release()
-
-
-def queue():
+def prepare_split(test=False):
     data = train_snapshot()
+    if Path(data["output"]).parent != FEATURES:
+        raise RuntimeError("Unexpected training root")
+    job = dict(spec=validation_spec(Path(data["output"]), test=test))
     training = Path(data["output"])
-    if training.parent != FEATURES:
-        raise RuntimeError("Unexpected feature drive or cache directory")
-    job = dict(stage="queued", spec=validation_spec(training))
-    if PLAN.exists() and read_plan() != job:
-        raise RuntimeError("Different queue already registered")
-    write_json(PLAN, job)
-    print(json.dumps(job), flush=True)
-    wait_for_cache()
-
+    verify_training(data, job["spec"])
+    if test:
+        validated_folder(training)
+    stage = "test" if test else "validation"
+    job["stage"] = stage
+    write_json(TEST_PLAN if test else PLAN, job)
+    print(f"Starting {stage} BF16 feature cache. Training disabled.", flush=True)
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--queue"]:
-        raise SystemExit("Use --queue to append the two validation manifests")
-    queue()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("split", choices=("training", "validation", "test"))
+    split = parser.parse_args().split
+    FOLDER.mkdir(parents=True, exist_ok=True)
+    with FileLock(RUN / "cache.lock", timeout=0):
+        from feature_cache import cli
+        if split != "training":
+            prepare_split(test=split == "test")
+        cli([] if split == "training" else ["--" + split])

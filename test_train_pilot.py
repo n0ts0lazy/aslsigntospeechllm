@@ -34,6 +34,21 @@ def clip(task="sentences", t=2):
 
 
 class PilotTests(unittest.TestCase):
+    def test_memory_failures_not_desktop_reserves(self):
+        from train_pilot import memory_exit, Resources, MEMORY_EXIT
+        resources = Resources.__new__(Resources)
+        resources.available = resources.free = Mock(return_value=.1)
+        resources.check()
+        journal = Mock()
+        for error in [torch.OutOfMemoryError("CUDA out of memory"), MemoryError(),
+                      RuntimeError("DefaultCPUAllocator: can't allocate memory")]:
+            with self.assertRaises(SystemExit) as caught, memory_exit(journal):
+                raise error
+            self.assertEqual(caught.exception.code, MEMORY_EXIT)
+        with self.assertRaisesRegex(RuntimeError, "bad shape"), memory_exit(journal):
+            raise RuntimeError("bad shape")
+        self.assertEqual(journal.record.call_count, 3)
+
     def test_read(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -136,6 +151,18 @@ class LocalIntegration(unittest.TestCase):
             self.assertTrue(torch.equal(encoded["position_ids"], train["position_ids"][:, :, :n]))
             self.assertTrue(train["labels"][0, :n].eq(-100).all())
             self.assertEqual(train["labels"][0, -1].item(), self.prompt.eos)
+
+    def test_history_mask_is_sentence_training_only(self):
+        p = Prompt(self.processor.tokenizer)
+        p.sentence_history_dropout = .1
+        first = clip()
+        val = replace(first, row=replace(first.row, split="val"))
+        mixed = [first, clip("words"), clip("alphabet", 1)]
+        data = p.batch(mixed)
+        torch.testing.assert_close(data["history_dropout"], torch.tensor([.1, 0., 0.]))
+        torch.testing.assert_close(data["labels"], self.prompt.batch(mixed)["labels"])
+        self.assertNotIn("history_dropout", p.batch([val]))
+        self.assertNotIn("history_dropout", p.batch([first], with_target=False))
 
     def test_padding_and_eos(self):
         batch = self.prompt.batch([clip(), clip("alphabet", 1)])

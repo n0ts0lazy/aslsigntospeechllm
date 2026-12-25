@@ -1,4 +1,4 @@
-param([Parameter(Position=0)][string]$Task='status',[Parameter(ValueFromRemainingArguments=$true)][string[]]$Options)
+param([Parameter(Position=0)][string]$Task='help',[Parameter(ValueFromRemainingArguments=$true)][string[]]$Options)
 $ErrorActionPreference='Stop'
 $env:HF_HOME=Join-Path $PSScriptRoot '.cache/huggingface'
 $env:TORCH_HOME=Join-Path $PSScriptRoot '.cache/torch'
@@ -10,19 +10,15 @@ Push-Location $PSScriptRoot
 try {
     switch ($Task) {
         'pilot' { & $python -B -u -X utf8 train_launch.py pilot }
-        'train-dashboard' { & $python -B -u -X utf8 train_launch.py view }
-        'dashboard' { & $python -B -u -X utf8 cache_dashboard.py @Options }
-        'cache' { & $python -B -u -X utf8 cache_dashboard.py --start }
-        'download' { & $python -B -X utf8 download_qwen.py }
-        'python' { & $python -B -X utf8 @Options }
-        default {
-            if ($Options.Count -eq 1 -and $Options[0] -eq 'train' -and
-                $Task.TrimStart('/') -in @('pause','release','resume','stop','retry','status')) {
-                & $python -B -u -X utf8 train_launch.py ($Task.TrimStart('/').ToLowerInvariant())
-            } else {
-                & $python -B -u -X utf8 control.py $Task @Options
-            }
-        }
+        'full' { & $python -B -u -X utf8 train_launch.py full }
+        'python' { & $python -B -u -X utf8 @Options }
+        'download' { & $python -B -u -X utf8 download_qwen.py }
+        'cache' { & $python -B -u -X utf8 validation_cache.py training }
+        'validation' { & $python -B -u -X utf8 validation_cache.py validation }
+        'test' { & $python -B -u -X utf8 validation_cache.py test }
+        default { throw 'Choose python, download, cache, validation, test, pilot or full' }
     }
-    if ($LASTEXITCODE) {throw "V2 command exited with $LASTEXITCODE"}
-} finally { Pop-Location }
+    exit $LASTEXITCODE
+} finally {
+    Pop-Location
+}

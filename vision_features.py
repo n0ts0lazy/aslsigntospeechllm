@@ -2,9 +2,8 @@
 from pathlib import Path
 import os, sys, io, hashlib, json, shutil, time, threading, zipfile, itertools
 from concurrent.futures import ThreadPoolExecutor
-from control import ROOT, RUN, parent_guard
+from control import ROOT, RUN
 from download_qwen import DEST, REV
-parent_guard()
 os.environ.setdefault('HF_HOME',str(ROOT/'.cache'/'huggingface'))
 os.environ.setdefault('TORCH_HOME',str(ROOT/'.cache'/'torch'))
 import av, cv2, numpy as np, psutil, torch

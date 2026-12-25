@@ -60,7 +60,7 @@ class CachedModel(nn.Module):
                 for name in MODEL_SETTINGS["targets"]:
                     setattr(attn, name, LoRA(getattr(attn, name)))
         width = decoder.config.hidden_size
-        device = head.weight.device
+        device = next(decoder.layers[0].parameters()).device
         self.spatial = GridResidual(width, False, channels).to(device)
         self.temporal = GridResidual(width, True, channels).to(device)
 
@@ -77,7 +77,7 @@ class CachedModel(nn.Module):
 
     def lookup(self, ids):
         table = self.decoder.embed_tokens
-        return table(ids.to(table.weight.device)).to(self.head.weight.device)
+        return table(ids.to(table.weight.device)).to(self.spatial.up.weight.device)
 
     def embed(self, input_ids, attention_mask, position_ids, features, grids, bypass=False):
         if (input_ids.ndim != 2 or input_ids.shape != attention_mask.shape
@@ -99,35 +99,61 @@ class CachedModel(nn.Module):
             rows.append(row.masked_scatter(mask[:, None], x))
         return torch.stack(rows)
 
-    def forward(self, input_ids, attention_mask, position_ids, features, grids, labels, bypass=False):
+    def forward(self, input_ids, attention_mask, position_ids, features, grids, labels, bypass=False,
+                history_dropout=None):
+        logits, targets = self.target_logits(input_ids, attention_mask, position_ids, features, grids,
+                                             labels, bypass, history_dropout)
+        return F.cross_entropy(logits.float(), targets)
+
+    def target_logits(self, input_ids, attention_mask, position_ids, features, grids, labels, bypass=False,
+                      history_dropout=None):
+        """Share the exact teacher-forced projection between the pilot and parity check."""
         embeds = self.embed(input_ids, attention_mask, position_ids, features, grids, bypass)
         score = labels != -100
         if (labels.shape != input_ids.shape or score[:, 0].any() or not score.any()
                 or (score & ~attention_mask.bool()).any() or not torch.equal(labels[score], input_ids[score])):
             raise ValueError("Expected unshifted target and EOS labels with -100 elsewhere")
+        if self.training and history_dropout is not None:
+            # Only a previous answer token used to predict a subsequent target is eligible.
+            # Keep EOS, prompts, video and supervised labels intact. RNG is checkpointed.
+            if history_dropout.shape != (len(labels),):
+                raise ValueError("Expected one history dropout rate per clip")
+            eligible = score[:, :-1] & score[:, 1:]
+            hide = torch.rand(eligible.shape, device=labels.device) < history_dropout[:, None]
+            embeds = embeds.masked_fill(F.pad(eligible & hide, (0, 1))[:, :, None], 0.)
         output = self.decoder(inputs_embeds=embeds, attention_mask=attention_mask,
                               position_ids=position_ids, use_cache=False)
         # Never project ignored video or prompt positions to the large vocabulary.
         selected = score[:, 1:]
         logits = self.head(output.last_hidden_state[:, :-1][selected])
-        return F.cross_entropy(logits.float(), labels[:, 1:][selected])
+        return logits, labels[:, 1:][selected]
 
     @torch.no_grad()
     def generate(self, input_ids, attention_mask, position_ids, features, grids,
-                 eos_token_id, max_new_tokens=64, bypass=False):
+                 eos_token_id, max_new_tokens=64, bypass=False, guard=None, rerank=None):
         if self.training or input_ids.size(0) != 1 or not attention_mask.all():
             raise ValueError("Use eval mode and one unpadded prompt")
         embeds = self.embed(input_ids, attention_mask, position_ids, features, grids, bypass)
         cache, tokens = None, []
         stops = {eos_token_id} if isinstance(eos_token_id, int) else set(eos_token_id)
         for _ in range(max_new_tokens):
+            if guard is not None:
+                guard()
             output = self.decoder(inputs_embeds=embeds, attention_mask=attention_mask,
                                   position_ids=position_ids, cache=cache, use_cache=True)
             cache = output.cache
-            next_id = self.head(output.last_hidden_state[:, -1:])[..., :self.text_rows].argmax(-1)
+            logits = self.head(output.last_hidden_state[:, -1:])[..., :self.text_rows]
+            if not torch.isfinite(logits).all():
+                raise FloatingPointError("Non-finite generation logits")
+            next_id = logits.argmax(-1)
             token = next_id.item()
             if token in stops:
                 break
+            if rerank is not None:
+                token = rerank(tokens, token, logits[0, 0])
+                if token in stops:
+                    break
+                next_id.fill_(token)
             tokens.append(token)
             embeds = self.lookup(next_id)
             position_ids = position_ids[..., -1:] + 1
@@ -143,9 +169,16 @@ def _compact_rows(source, rows, device):
     return result
 
 
-def load_model(vocab, guard=None):
-    """Stream the pinned local decoder. No vision, MTP or full GPU vocabulary."""
-    import psutil
+class HostHead(nn.Linear):
+    """Keep the unmodified BF16 output table resident in RAM during evaluation."""
+    def forward(self, x):
+        if torch.is_grad_enabled() or self.training or not x.is_cuda:
+            raise RuntimeError("Offloaded head requires CUDA evaluation")
+        return F.linear(x.to("cpu", self.weight.dtype), self.weight).to(x.device)
+
+
+def load_model(vocab, guard=None, *, original_bf16=False, allowed_rows=None, evaluation=False):
+    """Stream the pinned decoder. The full BF16 control is for evaluation only."""
     from accelerate import init_empty_weights
     from bitsandbytes.nn import Linear4bit, Params4bit
     from safetensors import safe_open
@@ -155,13 +188,12 @@ def load_model(vocab, guard=None):
 
     device = torch.device("cuda:0")
 
-    def check(extra=0):
+    def check():
         if guard is not None:
             guard()
-        if (torch.cuda.mem_get_info(device)[0] < 2.2 * 2**30 + extra
-                or psutil.virtual_memory().available < 21 * 2**30):
-            raise MemoryError("Insufficient free memory to continue loading Qwen")
 
+    if (original_bf16 or evaluation) and torch.is_grad_enabled():
+        raise ValueError("Baseline controls are evaluation-only")
     if json.loads((DEST.parent / "verified.json").read_text())["revision"] != REV:
         raise ValueError("Unverified Qwen revision")
     cfg = json.loads((DEST / "config.json").read_text())
@@ -176,7 +208,7 @@ def load_model(vocab, guard=None):
     # Keep nonpersistent rotary buffers real while constructing empty parameters.
     with init_empty_weights(include_buffers=False):
         decoder = Qwen3_5TextModel(text)
-        head = nn.Linear(text.hidden_size, len(rows), bias=False)
+        head = (HostHead if original_bf16 else nn.Linear)(text.hidden_size, len(rows), bias=False)
     for module in decoder.modules():
         for name, buf in module.named_buffers(recurse=False):
             setattr(module, name, buf.to(device))
@@ -192,15 +224,13 @@ def load_model(vocab, guard=None):
                 expected = pending.pop(key)
                 if key in ("lm_head.weight", prefix + "embed_tokens.weight"):
                     module = head if key == "lm_head.weight" else decoder.embed_tokens
-                    check(len(rows) * text.hidden_size * 2 + 128 * 2**20 if module is head else 0)
-                    if module is not head and psutil.virtual_memory().available < 22 * 2**30:
-                        raise MemoryError("Insufficient RAM for compact input table")
-                    table = _compact_rows(f.get_tensor(key), rows, device if module is head else "cpu")
+                    check()
+                    table = _compact_rows(f.get_tensor(key), rows, device if module is head and not original_bf16 else "cpu")
                     module.weight = nn.Parameter(table, False)
                     continue
                 path, name = key.removeprefix(prefix).rsplit(".", 1)
                 module = decoder.get_submodule(path)
-                check(512 * 2**20)
+                check()
                 value = f.get_tensor(key)
                 if value.shape != expected:
                     raise ValueError(f"Wrong tensor shape for {key}")
@@ -208,6 +238,9 @@ def load_model(vocab, guard=None):
                 if isinstance(module, nn.Linear) and ".mlp." in path:
                     if module.bias is not None or name != "weight":
                         raise ValueError(f"Unexpected projection {key}")
+                    if original_bf16:
+                        module.weight = nn.Parameter(value.to(device), False)
+                        continue
                     packed = Linear4bit(module.in_features, module.out_features, bias=False,
                                         compute_dtype=torch.bfloat16, compress_statistics=True,
                                         quant_type="nf4", device="meta")
@@ -220,7 +253,7 @@ def load_model(vocab, guard=None):
                 del value
     if pending:
         raise ValueError(f"Missing weights: {list(pending)}")
-    check(256 * 2**20)
+    check()
     decoder.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
     return CachedModel(decoder, head, vocab.compact(cfg["image_token_id"]), vocab.compact(cfg["video_token_id"]),
-                       text_rows=TEXT_ROWS)
+                       text_rows=TEXT_ROWS if allowed_rows is None else allowed_rows)
